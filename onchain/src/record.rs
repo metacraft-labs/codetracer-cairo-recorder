@@ -56,6 +56,15 @@ pub struct Recorded {
     pub events_written: usize,
     /// Steps positioned on a Cairo source line rather than a CASM listing line.
     pub cairo_steps: usize,
+    /// Per container step, in container order: the class it ran (an index into
+    /// `step_classes`) and the CASM pc it executed. The container keeps only the line a
+    /// step is SHOWN at, so a step put on a Cairo line no longer says which instruction it
+    /// was. The producer needs that pc for the instruction stream (Data-Contract §5.4,
+    /// amended 2026-11-25: the pc on every step). The first step is the writer's `start`,
+    /// which executed nothing: class -1, no pc.
+    pub step_class: Vec<i64>,
+    pub step_pc: Vec<Option<usize>>,
+    pub step_classes: Vec<ClassHash>,
 }
 
 fn big(f: &Felt, type_id: codetracer_trace_types::TypeId) -> ValueRecord {
@@ -157,6 +166,9 @@ pub fn write_container(
         internal_calls: 0,
         cairo_steps: 0,
         events_written: 0,
+        step_class: vec![-1],
+        step_pc: vec![None],
+        step_classes: vec![],
     };
 
     struct Ctx<'b> {
@@ -247,6 +259,15 @@ pub fn write_container(
                 None => TraceWriter::register_step_with_column(w, path, line_of(s.pc), None),
             }
             rec.steps += 1;
+            let k = match rec.step_classes.iter().position(|h| *h == f.class_hash) {
+                Some(k) => k,
+                None => {
+                    rec.step_classes.push(f.class_hash);
+                    rec.step_classes.len() - 1
+                }
+            };
+            rec.step_class.push(k as i64);
+            rec.step_pc.push(Some(s.pc));
             use cairo_vm::types::instruction::Opcode;
             match listing.decoded.get(&s.pc).map(|i| i.opcode) {
                 Some(Opcode::Call) => pending_call = true,

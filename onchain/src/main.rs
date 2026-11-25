@@ -248,6 +248,9 @@ fn main() -> Result<()> {
 /// The most blocks one `enumerate` may span: the range is BOUNDED by construction.
 const ENUMERATE_MAX_BLOCKS: u64 = 10_000;
 
+/// The per-step pc sidecar `trace-block` writes beside each container (`step-pcs.json`).
+const STEP_PCS_FORMAT: &str = "codetracer-cairo-onchain/step-pcs@1";
+
 fn enumerate(rpc: &rpc::Rpc, from: u64, to: u64, out: &Path) -> Result<()> {
     if to < from {
         bail!("enumerate {from}..={to}: the range is empty");
@@ -1122,6 +1125,28 @@ fn trace_block(
         let bytes = std::fs::metadata(&r.container)
             .map(|m| m.len())
             .unwrap_or(0);
+        // THE PC ON EVERY STEP, which the container cannot keep for a step shown on a Cairo
+        // line. A capture input for the producer's instruction stream (Data-Contract §5.4,
+        // amended 2026-11-25), not a published file. One entry per container step.
+        if r.step_pc.len() != r.steps || r.step_class.len() != r.steps {
+            bail!(
+                "{label}: {} step pc(s) and {} step class(es) for {} container steps",
+                r.step_pc.len(),
+                r.step_class.len(),
+                r.steps
+            );
+        }
+        let step_pcs_name = "step-pcs.json";
+        std::fs::write(
+            dir.join(step_pcs_name),
+            serde_json::to_vec(&json!({
+                "format": STEP_PCS_FORMAT,
+                "steps": r.steps,
+                "classes": r.step_classes.iter().map(|h| h.0.to_hex_string()).collect::<Vec<_>>(),
+                "class": r.step_class,
+                "pc": r.step_pc,
+            }))?,
+        )?;
         report["recorded"] = json!(true);
         report["container"] = json!({
             "file": r.container.file_name().map(|n| n.to_string_lossy().to_string()),
@@ -1134,6 +1159,7 @@ fn trace_block(
             "cairoSteps": r.cairo_steps,
             "cairoSources": cairo_files.iter().map(|(p, _)| p.display().to_string()).collect::<Vec<_>>(),
             "eventsJoinedToFrames": events_joined,
+            "stepPcs": step_pcs_name,
         });
         report["classes"] = json!(class_rows);
         report["frames"] =
