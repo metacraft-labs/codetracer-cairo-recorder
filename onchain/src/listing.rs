@@ -37,6 +37,11 @@ pub struct Listing {
     /// Entry point offset -> the ABI name of the function it dispatches to.
     pub entry_names: BTreeMap<usize, String>,
     pub cairo0: bool,
+    /// The pc one past the program's last word, where cairo-vm stops once an entry
+    /// point returns. A step is recorded there and executes nothing. The listing ends
+    /// with a label line for it, and `pc_line` maps it to that line, so the step is
+    /// shown where the listing says what it is. It used to fall back to line 1.
+    pub end_pc: usize,
 }
 
 fn reg(r: Register) -> &'static str {
@@ -311,6 +316,19 @@ pub fn build(rec: &ClassRecord, bound: Option<&Bound>) -> Listing {
             None => text.push_str(&format!("0x{pc:04x}  dw {}\n", words[pc].to_hex_string())),
         }
     }
+    // THE END OF THE PROGRAM. cairo-vm runs an entry point until the pc reaches the end
+    // of the program, and the recorder records that last step. Its pc is no instruction
+    // (one past the last word), so before this line it had no line and was shown at line
+    // 1 (`line_of`'s fallback): a label at the top of the listing. Measured on block
+    // 1,948,151's transaction: 5 steps. A label line and not a `0x…` line, because
+    // nothing is executed there and a reader of the listing must not take it for an
+    // instruction.
+    let end_pc = words.len();
+    line += 1;
+    text.push_str(&format!(
+        "// end of program: 0x{end_pc:04x}, where the VM stops once the entry point returns\n"
+    ));
+    pc_line.insert(end_pc, line);
     Listing {
         text,
         pc_line,
@@ -319,5 +337,6 @@ pub fn build(rec: &ClassRecord, bound: Option<&Bound>) -> Listing {
         decoded,
         entry_names,
         cairo0,
+        end_pc,
     }
 }

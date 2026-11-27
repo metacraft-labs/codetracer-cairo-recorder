@@ -65,6 +65,11 @@ pub struct Recorded {
     pub step_class: Vec<i64>,
     pub step_pc: Vec<Option<usize>>,
     pub step_classes: Vec<ClassHash>,
+    /// Steps at a program's end address (`Listing::end_pc`), which execute nothing.
+    pub steps_at_program_end: usize,
+    /// Steps on a CASM line whose pc the listing has no line for, so they were shown
+    /// at line 1. Zero is the expected reading, and any other value is a defect.
+    pub steps_on_unlisted_pc: usize,
 }
 
 fn big(f: &Felt, type_id: codetracer_trace_types::TypeId) -> ValueRecord {
@@ -169,6 +174,8 @@ pub fn write_container(
         step_class: vec![-1],
         step_pc: vec![None],
         step_classes: vec![],
+        steps_at_program_end: 0,
+        steps_on_unlisted_pc: 0,
     };
 
     struct Ctx<'b> {
@@ -256,7 +263,15 @@ pub fn write_container(
                     TraceWriter::register_step_with_column(w, p, Line(*l as i64), None);
                     rec.cairo_steps += 1;
                 }
-                None => TraceWriter::register_step_with_column(w, path, line_of(s.pc), None),
+                None => {
+                    if !listing.pc_line.contains_key(&s.pc) {
+                        rec.steps_on_unlisted_pc += 1;
+                    }
+                    TraceWriter::register_step_with_column(w, path, line_of(s.pc), None)
+                }
+            }
+            if s.pc == listing.end_pc {
+                rec.steps_at_program_end += 1;
             }
             rec.steps += 1;
             let k = match rec.step_classes.iter().position(|h| *h == f.class_hash) {

@@ -1160,6 +1160,8 @@ fn trace_block(
             "cairoSources": cairo_files.iter().map(|(p, _)| p.display().to_string()).collect::<Vec<_>>(),
             "eventsJoinedToFrames": events_joined,
             "stepPcs": step_pcs_name,
+            "stepsAtProgramEnd": r.steps_at_program_end,
+            "stepsOnUnlistedPc": r.steps_on_unlisted_pc,
         });
         report["classes"] = json!(class_rows);
         report["frames"] =

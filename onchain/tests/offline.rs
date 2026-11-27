@@ -973,6 +973,32 @@ fn a_block_inside_the_documented_hole_reproduces() {
     }
 }
 
+/// A step at a program's END (one past its last word, where cairo-vm stops once an
+/// entry point returns) executes nothing, and the listing ends with a label line for it.
+/// It used to have no line and was shown at line 1, the top of the listing. Block
+/// 1,948,151's transaction 0x215e… has 5 such steps.
+#[test]
+fn a_step_at_a_programs_end_is_shown_on_its_own_line_not_line_one() {
+    let b = trace_fixture("mainnet-1948151", "1948151");
+    let txs = b["perTransaction"].as_array().unwrap();
+    let recorded: Vec<&Value> = txs.iter().filter(|t| t["recorded"] == true).collect();
+    assert!(!recorded.is_empty());
+    for t in &recorded {
+        assert_eq!(
+            t["container"]["stepsOnUnlistedPc"], 0,
+            "{}: a step whose pc has no listing line is shown at line 1",
+            t["txHash"]
+        );
+    }
+    let hole = recorded
+        .iter()
+        .find(|t| t["txHash"].as_str().unwrap().starts_with("0x215e5604a76b"))
+        .unwrap();
+    // CONTROL: the program-end steps exist, so the zero above is a placement, not an
+    // absence.
+    assert_eq!(hole["container"]["stepsAtProgramEnd"], 5);
+}
+
 // ── The divergence corpus: one case per applicable cell of the recorder coverage taxonomy
 //
 // `corpus/starknet-divergence-corpus.json` declares every taxonomy cell applicable to
