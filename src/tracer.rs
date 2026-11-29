@@ -3704,11 +3704,11 @@ fn statement_columns_on_line(line_text: &str) -> Vec<u32> {
             b'"' => in_str = true,
             b'\'' => in_char = true,
             b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => {
-                if depth > 0 {
-                    depth -= 1;
-                }
-            }
+            // A stray closer (e.g. the `})` that ends a block opened on an
+            // earlier line) is ignored rather than driving `depth` negative,
+            // which would hide every later top-level `;` on the line.  The
+            // `depth == 0` case falls through to the `_` arm.
+            b')' | b']' | b'}' if depth > 0 => depth -= 1,
             b';' if depth == 0 => {
                 at_statement_start = true;
             }
@@ -3766,6 +3766,20 @@ mod tests {
         let cols = statement_columns_on_line("    let x = foo(1, 2); let y = 3;");
         assert_eq!(cols.len(), 2);
         assert_eq!(cols[0], 5);
+    }
+
+    #[test]
+    fn test_statement_columns_stray_closer_does_not_hide_later_statements() {
+        // The line closes a block opened on an earlier line, so `}` and `)`
+        // arrive at depth 0.  They must be ignored rather than drive the
+        // depth negative: the `;` after them is still top-level, so the
+        // following statement gets its own column.
+        //
+        //   "    }); let y = 0;"
+        //        ^   ^
+        //        5   9
+        let cols = statement_columns_on_line("    }); let y = 0;");
+        assert_eq!(cols, vec![5, 9]);
     }
 
     #[test]
