@@ -85,6 +85,15 @@ import os
 import repro_project_dsl
 import repro_dsl_stdlib/foreign_env
 import repro_dsl_stdlib/packages/sh
+# The package definitions of the tools `uses:` names that the modules above
+# do not define. Nix-mode tool provisioning (forced on NixOS CI runners)
+# resolves a tool only from a definition in scope when the recipe compiles,
+# and without these imports it refuses with "carries no realization of any
+# kind" (observed on a NixOS CI runner).
+import repro_dsl_stdlib/packages/tar
+import repro_dsl_stdlib/packages/gzip
+import repro_dsl_stdlib/packages/curl
+import repro_dsl_stdlib/packages/just
 
 # The owning constructor of ``ct-print``. It lives in the sibling checkout this
 # repository's tests and cargo ``path`` dependencies already resolve.
