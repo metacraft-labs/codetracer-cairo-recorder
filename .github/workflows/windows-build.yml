@@ -63,5 +63,14 @@ jobs:
           echo "CAIRO_CORELIB_DIR=$dest\corelib\src" >> $env:GITHUB_ENV
       - name: Check
         run: dev-exec cargo check
+      - name: Build ct-print
+        # tests/test_column_aware.rs, test_tracer.rs and test_source_locals.rs
+        # decode their recordings with
+        # ../codetracer-trace-format-nim/ct-print.exe and fail when it is
+        # absent. Nothing else on this lane builds it: Cargo compiles only the
+        # writer library. It follows Check because the writer's build script
+        # runs `nimble install --depsOnly`, which installs the Nim packages
+        # ct-print imports (stew, results). See the `build-ct-print` recipe.
+        run: dev-exec just build-ct-print
       - name: Test
         run: dev-exec cargo test

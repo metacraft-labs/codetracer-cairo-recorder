@@ -44,6 +44,15 @@ test-rust:
 verify-cli-convention:
   bash tests/verify-cli-convention-no-silent-skip.sh
 
+# Build `ct-print` in the sibling codetracer-trace-format-nim checkout. The
+# tests read their recordings back with it at the fixed path
+# `../codetracer-trace-format-nim/ct-print` (`ct-print.exe` on Windows), and
+# fail when it is absent; Cargo builds only the writer library. The sibling's
+# `buildCtPrint` nimble task owns the compile flags. The Windows Build
+# workflow runs this before `cargo test`.
+build-ct-print:
+  cd ../codetracer-trace-format-nim && nimble buildCtPrint
+
 lint: onchain-lint
   cargo fmt --check
   cargo clippy --locked --all-targets -- -D warnings
