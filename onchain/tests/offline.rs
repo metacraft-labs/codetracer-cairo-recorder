@@ -1094,3 +1094,153 @@ fn the_divergence_corpus_covers_exactly_what_it_declares() {
         problems.join("\n")
     );
 }
+
+/// An invoke that carries `proof_facts`, which the endpoint serves only when asked
+/// (`INCLUDE_PROOF_FACTS`). Block 18,220,833's third transaction carries 9, and its
+/// account's multicall fails with EMPTY_PROOF_FACTS when replayed without them.
+#[test]
+fn an_invoke_with_proof_facts_reproduces() {
+    let b = trace_fixture("mainnet-18220833", "18220833");
+    assert_eq!(
+        (b["transactions"].as_u64(), b["replayed"].as_u64()),
+        (Some(3), Some(3)),
+        "{b:#}"
+    );
+    for k in ["storageEntries", "nonces", "classHashes"] {
+        assert_eq!(b["blockStateDiff"][k]["matches"], true, "{k}");
+    }
+    assert_eq!(b["proofFactsRequested"], true);
+}
+
+/// CONTROL: the same transcript with the block's answer filed under the PLAIN request
+/// only, as a transcript recorded before the flag holds it. The run falls back to that
+/// request and says so in `proofFactsRequested`, rather than failing or claiming the
+/// flagged answer. (That a replay WITHOUT the facts diverges was measured live: the third
+/// transaction reverts with EMPTY_PROOF_FACTS and the block is 2/3. It cannot be replayed
+/// from this transcript, whose state prefetch was asked with the facts in the bodies.)
+#[test]
+fn control_a_transcript_without_the_flagged_request_falls_back_and_says_so() {
+    let fx = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mainnet-18220833");
+    let t = scratch("plain-block-request-transcript");
+    copy_dir(&fx, &t);
+    let idx_path = t.join("index.json");
+    let mut idx: Value =
+        serde_json::from_str(&std::fs::read_to_string(&idx_path).unwrap()).unwrap();
+    let answers = idx["answers"].as_object_mut().unwrap();
+    let file = answers
+        .remove(
+            r#"starknet_getBlockWithReceipts [{"block_number":18220833},["INCLUDE_PROOF_FACTS"]]"#,
+        )
+        .expect("the fixture holds the flagged request");
+    answers.insert(
+        r#"starknet_getBlockWithReceipts [{"block_number":18220833}]"#.to_string(),
+        file,
+    );
+    std::fs::write(&idx_path, idx.to_string()).unwrap();
+    let out = scratch("plain-block-request-out");
+    let b = run_at(&t, "18220833", &out);
+    assert_eq!(b["proofFactsRequested"], false);
+    assert_eq!(b["replayed"].as_u64(), Some(3), "{b:#}");
+    let _ = std::fs::remove_dir_all(&t);
+}
+
+fn run_at(transcript: &Path, block: &str, out: &Path) -> Value {
+    let o = Command::new(env!("CARGO_BIN_EXE_codetracer-cairo-onchain"))
+        .args(["trace-block", block, "--transcript-in"])
+        .arg(transcript)
+        .arg("-o")
+        .arg(out)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let b =
+        serde_json::from_str(&std::fs::read_to_string(out.join("block.json")).unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(out);
+    b
+}
+
+fn enumerate_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/enumerate-16664296")
+}
+
+fn run_enumerate(transcript: &Path, name: &str) -> (std::process::Output, Option<Value>) {
+    let out = scratch(name);
+    std::fs::create_dir_all(&out).unwrap();
+    let file = out.join("enumeration.json");
+    let o = Command::new(env!("CARGO_BIN_EXE_codetracer-cairo-onchain"))
+        .args(["enumerate", "16664296", "16664305", "--transcript-in"])
+        .arg(transcript)
+        .arg("-o")
+        .arg(&file)
+        .output()
+        .unwrap();
+    let doc = std::fs::read_to_string(&file)
+        .ok()
+        .map(|t| serde_json::from_str(&t).unwrap());
+    let _ = std::fs::remove_dir_all(&out);
+    (o, doc)
+}
+
+/// Ten blocks around the Ekubo transaction's: every row the node listed is counted, and
+/// the count is checked against the blocks' own figures rather than reported alone.
+#[test]
+fn a_bounded_range_enumerates_and_its_count_agrees() {
+    let (o, doc) = run_enumerate(&enumerate_fixture(), "enumerate-ok");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let d = doc.unwrap();
+    assert_eq!(
+        (d["blocks"].as_u64(), d["transactions"].as_u64()),
+        (Some(10), Some(26))
+    );
+    assert_eq!(d["statedSum"], 26);
+    assert_eq!(d["agree"], true);
+    // The order is the chain's: the fixture transaction is block 16,664,301's only row.
+    let rows: Vec<&Value> = d["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["block"] == 16664301)
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0]["txHash"],
+        "0x295683d081359be8f7b3d2f7384d2e2c56bf683c14543cfb5b1f6729849c79d"
+    );
+}
+
+/// CONTROL: one hash taken out of one block's listing. The enumeration is then short by
+/// one, and that shows as a disagreement naming the block, with exit 1 — not as a
+/// smaller number with nothing to compare it against.
+#[test]
+fn control_a_short_listing_is_a_disagreement_naming_its_block() {
+    use std::io::Write;
+    let t = scratch("enumerate-short-transcript");
+    copy_dir(&enumerate_fixture(), &t);
+    let idx: Value =
+        serde_json::from_str(&std::fs::read_to_string(t.join("index.json")).unwrap()).unwrap();
+    let f = idx["answers"][r#"starknet_getBlockWithTxHashes [{"block_number":16664297}]"#]
+        .as_str()
+        .expect("the fixture holds block 16,664,297's listing")
+        .to_string();
+    let mut a = gz_json(&t.join("answers").join(&f));
+    let removed = a["result"]["transactions"].as_array_mut().unwrap().pop();
+    assert!(removed.is_some());
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(a.to_string().as_bytes()).unwrap();
+    std::fs::write(t.join("answers").join(&f), gz.finish().unwrap()).unwrap();
+
+    let (o, doc) = run_enumerate(&t, "enumerate-short");
+    let _ = std::fs::remove_dir_all(&t);
+    assert_eq!(o.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("DISAGREE"), "{err}");
+    assert!(
+        err.contains("block 16664297: its count is 6 but 5 row(s) enumerated"),
+        "{err}"
+    );
+    let d = doc.unwrap();
+    assert_eq!(
+        (d["transactions"].as_u64(), d["statedSum"].as_u64()),
+        (Some(25), Some(26))
+    );
+}

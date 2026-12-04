@@ -44,6 +44,15 @@ test-rust:
 verify-cli-convention:
   bash tests/verify-cli-convention-no-silent-skip.sh
 
+# Build `ct-print` in the sibling codetracer-trace-format-nim checkout. The
+# tests read their recordings back with it at the fixed path
+# `../codetracer-trace-format-nim/ct-print` (`ct-print.exe` on Windows), and
+# fail when it is absent; Cargo builds only the writer library. The sibling's
+# `buildCtPrint` nimble task owns the compile flags. The Windows Build
+# workflow runs this before `cargo test`.
+build-ct-print:
+  cd ../codetracer-trace-format-nim && nimble buildCtPrint
+
 lint: onchain-lint
   cargo fmt --check
   cargo clippy --locked --all-targets -- -D warnings
@@ -286,7 +295,7 @@ onchain-lint:
   nix develop .#onchain --command bash -c 'cd onchain && ./vendor-blockifier.sh && cargo fmt --check && cargo clippy --release --locked --all-targets -- -D warnings'
 
 # Record every transaction of one mainnet block (or only --tx ones) into OUT.
-#   just onchain-trace-block 16664437 https://api.cartridge.gg/x/starknet/mainnet ./out
+#   just onchain-trace-block 16664437 https://starknet-rpc.publicnode.com ./out
 onchain-trace-block BLOCK RPC OUT *ARGS: onchain-build
   onchain/target/release/codetracer-cairo-onchain trace-block {{BLOCK}} --rpc-url {{RPC}} -o {{OUT}} {{ARGS}}
 
