@@ -25,8 +25,8 @@
 ## CI cross-checks this through the side-by-side `ci.yml` (nix) +
 ## `ci-reprobuild.yml` (reprobuild) flow per Repo-Requirements §2.9.
 ##
-## **This repo is a Rust CONSUMER of two sibling crates, but NOT a
-## reprobuild ``uses: "<sibling>"`` consumer.** The recorder's
+## **This repo is a Rust CONSUMER of two sibling crates, which cargo,
+## not reprobuild, wires in.** The recorder's
 ## ``Cargo.toml`` pulls in two crates from the sibling
 ## ``codetracer-trace-format`` repo via cargo ``path`` dependencies:
 ## ``codetracer_trace_types`` and ``codetracer_trace_writer_nim``. Both
@@ -40,6 +40,8 @@
 ## ``codetracer_trace_writer_nim``'s ``build.rs`` compiles at cargo
 ## build time (``nim`` + ``nimble`` + ``capnp`` + ``zstd``) is declared
 ## in ``uses:``, and cargo does the cross-crate wiring itself. The
+## siblings are still named in ``uses:``, so ``repro.lock`` pins the
+## revisions CI clones (see the comment there). The
 ## recorder crate itself has NO ``build.rs`` — the only cargo-build
 ## inputs are the manifest, the lock, and the ``src`` tree.
 ##
@@ -83,6 +85,15 @@ import os
 import repro_project_dsl
 import repro_dsl_stdlib/foreign_env
 import repro_dsl_stdlib/packages/sh
+# The package definitions of the tools `uses:` names that the modules above
+# do not define. Nix-mode tool provisioning (forced on NixOS CI runners)
+# resolves a tool only from a definition in scope when the recipe compiles,
+# and without these imports it refuses with "carries no realization of any
+# kind" (observed on a NixOS CI runner).
+import repro_dsl_stdlib/packages/tar
+import repro_dsl_stdlib/packages/gzip
+import repro_dsl_stdlib/packages/curl
+import repro_dsl_stdlib/packages/just
 
 # The owning constructor of ``ct-print``. It lives in the sibling checkout this
 # repository's tests and cargo ``path`` dependencies already resolve.
@@ -104,6 +115,23 @@ const CairoCorelibMarker = CairoCorelibSrcDir & "/lib.cairo"
 
 package codetracer_cairo_recorder:
   defaultToolProvisioning "path"
+
+  # CI clones these siblings beside the checkout, and the clone actions
+  # resolve each one from the committed lock, so the lock must pin them.
+  # Only CI jobs outside this recipe's graph read them; no build edge does,
+  # so they are pinned, not used. The siblings the build reads are named in
+  # `uses:` below.
+  # - `codetracer`: the `siblings:` lists in cross-repo-tests.yml (its lock
+  #   pin unless a dispatch names a ref) and windows-build.yml.
+  #   ci-windows-diy.yml names its own exact revision and does not read the
+  #   lock.
+  # - `codetracer-vscode-extension`: the WDIO lane in cross-repo-tests.yml
+  #   (its lock pin unless a dispatch names a ref).
+  # - `nix-blockchain-development`: cross-repo-tests.yml.
+  pinned:
+    "codetracer"
+    "codetracer-vscode-extension"
+    "nix-blockchain-development"
 
   uses:
     # Rust toolchain — declared by version so the tarball-direct
@@ -147,6 +175,18 @@ package codetracer_cairo_recorder:
     # that omits any of ``CtPrintToolSelectors`` (the C compiler plus
     # ``zstd-dev``), on Windows as on POSIX.
     "zstd-dev"
+
+    # Workspace siblings the build reads by path: the cargo build compiles
+    # codetracer-trace-format's crates (``codetracer_trace_writer_nim``'s
+    # ``build.rs`` builds codetracer-trace-format-nim's Nim library); this
+    # recipe imports that repo's ``build_writer_artifacts``; and the ct-print
+    # edge below compiles from nim-stew and nim-results (the trace-format-nim
+    # package's nimble ``requires``). Naming them here is what pins them in
+    # ``repro.lock``, so CI clones the revisions the build was tested against.
+    "codetracer-trace-format"
+    "codetracer-trace-format-nim"
+    "nim-stew"
+    "nim-results"
 
     # ``nimble install --depsOnly`` in ``codetracer_trace_writer_nim``'s
     # build.rs fetches the FFI's requirements with git.
@@ -338,12 +378,19 @@ package codetracer_cairo_recorder:
     # after it and names the binary as an input, so a missing or rebuilt
     # ``ct-print`` re-runs the tests.
     #
-    # It runs after the test build because that build's
-    # ``codetracer_trace_writer_nim`` ``build.rs`` is what installs the
-    # sibling's nimble ``requires`` (``results``, ``stew``) into the nimble
-    # path this compile resolves them from.
+    # ct-print imports the trace-format-nim package's nimble ``requires``
+    # (``stew``, ``results``). They are compiled from the pinned nim-stew and
+    # nim-results checkouts named in ``uses:`` and from nowhere else:
+    # ``buildCtPrint`` passes ``--noNimblePath`` with these directories, and
+    # Reprobuild compiles Nim on a scratch HOME, so the ``~/.nimble`` the cargo
+    # build's ``build.rs`` populates is never visible to this edge. That is
+    # also why the edge is not ordered after the cargo test build.
+    const nimDependencyRoots = ["../nim-stew", "../nim-results"]
+    var nimDependencyDirs: seq[string] = @[]
+    for dependencyRoot in nimDependencyRoots:
+      nimDependencyDirs.add(normalizedPath(activeProviderProjectRoot() / dependencyRoot))
     let ctPrintBuild = buildCtPrint(traceFormatNimRoot,
-                                    after = @[testsBuild.action])
+                                    nimDependencyDirs = nimDependencyDirs)
 
     let testsRun = cargo.test(
       locked = true,

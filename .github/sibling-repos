@@ -5,3 +5,5 @@
 # run `repro lock refresh` and commit repro.lock. Do not add `=<ref>` here.
 codetracer-trace-format
 codetracer-trace-format-nim
+nim-stew
+nim-results
