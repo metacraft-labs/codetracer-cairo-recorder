@@ -6685,6 +6685,10 @@ fn test_l1_messaging_test_rejects_destination_wider_than_20_bytes() {
             format!("l1_message to_address {bad:?} is not a 20-byte Ethereum address"),
             "error for {bad}"
         );
+        assert!(
+            !out_dir.exists(),
+            "a refused trace must leave no output: {out_dir:?}"
+        );
     }
 }
 
@@ -7087,8 +7091,11 @@ fn test_syscalls_test_starknet_syscalls_typed() {
 }
 
 /// A syscall return whose value does not parse as its declared kind
-/// (or a struct return without a type name or fields) is refused before
-/// any output is written, instead of being recorded as a made-up value.
+/// (or a struct return without a type name or fields, or no return value
+/// at all) is refused before any output is written, instead of being
+/// recorded as a made-up value.  So are a syscall argument, an L1
+/// message's sender or payload, and a storage slot that is not a felt
+/// (a storage slot is below 2**251).
 #[test]
 fn test_syscalls_test_rejects_unparseable_return_values() {
     let tmp_dir = tempfile::tempdir().expect("tempdir");
@@ -7121,13 +7128,51 @@ fn test_syscalls_test_rejects_unparseable_return_values() {
                 "return_kind": "bool", "return_value": "yes"}),
             "syscall check_ecdsa_signature: \"yes\" is not a bool",
         ),
+        (
+            serde_json::json!({"type": "syscall", "name": "get_caller_address",
+                "return_kind": "address"}),
+            "syscall get_caller_address: no return_value",
+        ),
+        (
+            serde_json::json!({"type": "syscall", "name": "get_chain_id",
+                "return_kind": "felt252", "return_value": "SN_MAIN"}),
+            "syscall get_chain_id: \"SN_MAIN\" is not a felt252",
+        ),
+        (
+            serde_json::json!({"type": "syscall", "name": "check_ecdsa_signature",
+                "return_kind": "bool", "return_value": "true",
+                "args": [{"name": "message_hash", "value": "0x1"},
+                         {"name": "public_key", "value": "0xpk"}]}),
+            "syscall check_ecdsa_signature: arg public_key: \"0xpk\" is not a felt252",
+        ),
+        (
+            serde_json::json!({"type": "l1_message", "from_address": "0xfeed",
+                "to_address": "0x1234", "payload": ["0x1", "-2"]}),
+            "l1_message payload[1]: \"-2\" is not a felt252",
+        ),
+        (
+            serde_json::json!({"type": "l1_message", "from_address": "feed",
+                "to_address": "0x1234", "payload": []}),
+            "l1_message from_address: \"feed\" is not a felt252",
+        ),
+        (
+            serde_json::json!({"type": "storage_read", "contract": "0xcafe",
+                "key": "value", "value": "0", "address": "0xslot"}),
+            "storage_read 0xcafe:value: \"0xslot\" is not a storage address",
+        ),
+        (
+            serde_json::json!({"type": "storage_write", "contract": "0xcafe",
+                "key": "value", "old_value": "0", "new_value": "7",
+                "address": "0x800000000000000000000000000000000000000000000000000000000000000"}),
+            "storage_write 0xcafe:value: \"0x800000000000000000000000000000000000000000000000000000000000000\" is not a storage address",
+        ),
     ];
     for (i, (entry, expected)) in cases.into_iter().enumerate() {
         let trace_path = tmp_dir.path().join(format!("trace{i}.json"));
         let json = serde_json::json!({"contract_address": "0xfeed", "entries": [entry]});
         std::fs::write(&trace_path, json.to_string()).unwrap();
         let entries = codetracer_cairo_recorder::starknet::parse_snforge_trace(&trace_path)
-            .expect("the syscall entry parses");
+            .expect("the entry parses");
         let out_dir = tmp_dir.path().join(format!("traces{i}"));
         let err = codetracer_cairo_recorder::starknet::write_starknet_trace(
             &trace_path,

@@ -233,12 +233,15 @@ fn trace_starknet(args: TraceStarknetArgs) -> Result<()> {
         return Ok(());
     }
 
+    // Parse and check the trace before creating the output directory,
+    // so a refused trace leaves nothing behind.
+    let entries = codetracer_cairo_recorder::starknet::parse_snforge_trace(&trace_path)?;
+    eprintln!("Parsed {} trace entries", entries.len());
+    codetracer_cairo_recorder::starknet::validate_snforge_entries(&entries)?;
+
     let out_dir = resolve_out_dir(args.out_dir);
     std::fs::create_dir_all(&out_dir)
         .with_context(|| format!("cannot create output dir: {}", out_dir.display()))?;
-
-    let entries = codetracer_cairo_recorder::starknet::parse_snforge_trace(&trace_path)?;
-    eprintln!("Parsed {} trace entries", entries.len());
 
     codetracer_cairo_recorder::starknet::write_starknet_trace(&trace_path, &entries, &out_dir)?;
 

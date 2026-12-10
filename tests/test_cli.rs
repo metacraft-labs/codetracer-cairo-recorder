@@ -131,3 +131,39 @@ fn test_record_invalid_file() {
         stderr
     );
 }
+
+/// `trace-starknet` refuses a trace with a malformed entry before it
+/// creates the output directory, so a refused trace leaves nothing behind.
+#[test]
+fn test_trace_starknet_refused_trace_creates_no_out_dir() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let trace_path = tmp.path().join("trace.json");
+    std::fs::write(
+        &trace_path,
+        r#"{"contract_address": "0xfeed", "entries": [{"type": "l1_message",
+            "from_address": "0xfeed", "to_address": "0xnot-an-address",
+            "payload": ["0x1"]}]}"#,
+    )
+    .unwrap();
+    let out_dir = tmp.path().join("traces");
+    let output = cargo_bin()
+        .args(["trace-starknet"])
+        .arg(&trace_path)
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .env_remove("CODETRACER_CAIRO_RECORDER_DISABLED")
+        .output()
+        .expect("failed to run");
+    assert!(
+        !output.status.success(),
+        "a malformed trace must be refused"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            r#"l1_message to_address "0xnot-an-address" is not a 20-byte Ethereum address"#
+        ),
+        "stderr: {stderr}"
+    );
+    assert!(!out_dir.exists(), "no output directory for a refused trace");
+}

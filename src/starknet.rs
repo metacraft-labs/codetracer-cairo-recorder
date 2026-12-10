@@ -114,16 +114,14 @@ pub enum TraceEntry {
     ///   big-endian felt of a contract / wallet address.  Encoded as a
     ///   `0x`-prefixed hex string of up to 32 bytes (64 hex chars) in
     ///   the JSON; the recorder pads to 32 bytes.
-    /// * `"u64"` — `ValueRecord::Int` decoded from the decimal /
-    ///   `0x`-prefixed string.  Used for the block-timestamp /
+    /// * `"u64"` — decoded from the decimal / `0x`-prefixed string;
+    ///   `ValueRecord::Int` when it fits in an `i64`, else
+    ///   `ValueRecord::BigInt`.  Used for the block-timestamp /
     ///   block-number / nonce-style syscalls.
-    ///
-    /// Unrecognised `return_kind` values fall back to a string-typed
-    /// `ValueRecord::String` so the trace stays self-describing without
-    /// pretending to know the value's shape.
-    ///
     /// * `"u128"` — like `"u64"`, against a dedicated `u128` type id.
-    /// * `"felt252"` — the felt string, typed `felt252`.
+    /// * `"bool"` — `ValueRecord::Bool` (`true` / `false` / `1` / `0`).
+    /// * `"felt252"` — the felt string (a number below P), typed
+    ///   `felt252`.
     /// * `"struct"` — a struct value (`get_block_info`, `get_tx_info`):
     ///   `return_type` names the struct and `return_fields` lists its
     ///   fields in order, each with its own `kind` (any of the scalar
@@ -131,13 +129,19 @@ pub enum TraceEntry {
     ///   whose type is `<return_type>{<field>,...}`; `return_value` is
     ///   unused.
     ///
-    /// A value that does not parse as its declared kind (and a struct
-    /// return without a type name or fields) is refused before any
-    /// output is written, rather than recorded as a made-up value.
+    /// Unrecognised `return_kind` values fall back to a string-typed
+    /// `ValueRecord::String` so the trace stays self-describing without
+    /// pretending to know the value's shape.
+    ///
+    /// A missing `return_value` (for any kind but `"struct"`), a value
+    /// that does not parse as its declared kind, and a struct return
+    /// without a type name or fields are refused before any output is
+    /// written, rather than recorded as a made-up value.
     ///
     /// `args` (optional) lists the syscall's arguments in call order, each
     /// a named felt; they surface as the frame's call args, typed
-    /// `felt252`.  Absent → the frame has no args.
+    /// `felt252`.  Absent → the frame has no args.  An argument that is
+    /// not a felt is refused.
     #[serde(rename = "syscall")]
     Syscall {
         name: String,
@@ -163,8 +167,8 @@ pub enum TraceEntry {
     /// 20-byte form) and the payload (`ValueRecord::Sequence` of
     /// `felt252`, a `Span`), and as one `EventLogKind::EvmEvent` io_event
     /// tagged `L1Message:<from_address>` (its metadata, and the start of
-    /// its text).  A
-    /// destination that is not a 20-byte hex address fails the write.
+    /// its text).  A destination wider than 20 bytes, and a sender or
+    /// payload item that is not a felt, fail the write.
     #[serde(rename = "l1_message")]
     L1Message {
         from_address: String,
@@ -176,22 +180,149 @@ pub enum TraceEntry {
 /// Normalise an L1 (Ethereum) address to its 20-byte form: `0x` followed
 /// by 40 lowercase hex digits, left-padded with zeros.
 ///
-/// The input is a `0x`-prefixed (or bare) hex string as the trace JSON
-/// carries it; leading zeros are allowed as long as the value fits in 20
-/// bytes.  Anything else (no digits, a non-hex digit, a value wider than
-/// 160 bits) is not an Ethereum address and is refused.
+/// The input is a number as the trace JSON carries every felt: `0x` hex
+/// or bare decimal.  Leading zeros are allowed as long as the value fits
+/// in 20 bytes.  Anything else (no digits, a stray character, a value
+/// wider than 160 bits) is not an Ethereum address and is refused.
 pub fn eth_address_20_bytes(text: &str) -> Result<String> {
-    let bare = text
-        .strip_prefix("0x")
-        .or_else(|| text.strip_prefix("0X"))
-        .unwrap_or(text);
-    let significant = bare.trim_start_matches('0');
-    if bare.is_empty() || !bare.chars().all(|c| c.is_ascii_hexdigit()) || significant.len() > 40 {
-        return Err(eyre!(
+    match u256_bytes(text) {
+        Some(bytes) if bytes[..12].iter().all(|&b| b == 0) => {
+            Ok(format!("0x{}", hex(&bytes[12..])))
+        }
+        _ => Err(eyre!(
             "l1_message to_address {text:?} is not a 20-byte Ethereum address"
-        ));
+        )),
     }
-    Ok(format!("0x{:0>40}", significant.to_ascii_lowercase()))
+}
+
+/// The StarkNet field prime P = 2**251 + 17 * 2**192 + 1, big-endian.
+const FELT_PRIME: [u8; 32] = [
+    0x08, 0, 0, 0, 0, 0, 0, 0x11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0x01,
+];
+/// Contract addresses are below 2**251 - 256 (StarkNet's address bound).
+const CONTRACT_ADDRESS_BOUND: [u8; 32] = [
+    0x07, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00,
+];
+/// Storage addresses are below 2**251.
+const STORAGE_ADDRESS_BOUND: [u8; 32] = [
+    0x08, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0,
+];
+
+/// Parse a number as the trace JSON carries it, `0x` (or `0X`) hex or bare
+/// decimal, into 32 big-endian bytes.  `None` for anything else: no
+/// digits, a sign, a stray character, or a value of 2**256 or more.
+fn u256_bytes(text: &str) -> Option<[u8; 32]> {
+    let mut out = [0u8; 32];
+    if let Some(digits) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        let significant = digits.trim_start_matches('0');
+        if significant.len() > 64 {
+            return None;
+        }
+        for (i, c) in significant.chars().rev().enumerate() {
+            let nibble = c.to_digit(16)? as u8;
+            out[31 - i / 2] |= nibble << (4 * (i % 2));
+        }
+    } else {
+        if text.is_empty() || !text.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        for c in text.chars() {
+            // out = out * 10 + digit, refusing a carry out of the top byte.
+            let mut carry = c.to_digit(10)? as u16;
+            for byte in out.iter_mut().rev() {
+                let v = u16::from(*byte) * 10 + carry;
+                *byte = (v & 0xff) as u8;
+                carry = v >> 8;
+            }
+            if carry != 0 {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// A felt252: a number below P, as 32 big-endian bytes.
+fn felt_bytes(text: &str) -> Option<[u8; 32]> {
+    u256_bytes(text).filter(|b| *b < FELT_PRIME)
+}
+
+/// Lowercase hex digits of `bytes`, two per byte.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Refuse a trace whose entries carry a value the writer would otherwise
+/// have to make up or misread: an L1 destination that is not a 20-byte
+/// Ethereum address, an L1 sender or payload item, a syscall argument or
+/// a storage slot that is not a felt (a storage slot is below 2**251),
+/// and a syscall return that does not parse as its declared kind.
+pub fn validate_snforge_entries(entries: &[TraceEntry]) -> Result<()> {
+    for entry in entries {
+        match entry {
+            TraceEntry::L1Message {
+                from_address,
+                to_address,
+                payload,
+            } => {
+                eth_address_20_bytes(to_address)?;
+                if felt_bytes(from_address).is_none() {
+                    return Err(eyre!(
+                        "l1_message from_address: {from_address:?} is not a felt252"
+                    ));
+                }
+                if let Some((i, item)) = payload
+                    .iter()
+                    .enumerate()
+                    .find(|(_, item)| felt_bytes(item).is_none())
+                {
+                    return Err(eyre!("l1_message payload[{i}]: {item:?} is not a felt252"));
+                }
+            }
+            TraceEntry::Syscall { name, args, .. } => {
+                if let Some(arg) = args.iter().find(|a| felt_bytes(&a.value).is_none()) {
+                    return Err(eyre!(
+                        "syscall {name}: arg {}: {:?} is not a felt252",
+                        arg.name,
+                        arg.value
+                    ));
+                }
+                parse_syscall_return(entry)?;
+            }
+            TraceEntry::StorageRead {
+                contract,
+                key,
+                address,
+                ..
+            }
+            | TraceEntry::StorageWrite {
+                contract,
+                key,
+                address,
+                ..
+            } => {
+                let op = match entry {
+                    TraceEntry::StorageRead { .. } => "storage_read",
+                    _ => "storage_write",
+                };
+                if !address.is_empty()
+                    && !u256_bytes(address).is_some_and(|b| b < STORAGE_ADDRESS_BOUND)
+                {
+                    return Err(eyre!(
+                        "{op} {contract}:{key}: {address:?} is not a storage address"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// One named argument of a [`TraceEntry::Syscall`]: the parameter name
@@ -230,12 +361,14 @@ enum SyscallValue {
     },
 }
 
-/// Parse a decimal or `0x` hex unsigned integer.
+/// Parse a decimal or `0x` hex unsigned integer below 2**128.
 fn parse_unsigned(value: &str) -> Option<u128> {
-    match value.strip_prefix("0x") {
-        Some(hex) => u128::from_str_radix(hex, 16).ok(),
-        None => value.parse::<u128>().ok(),
+    let bytes = u256_bytes(value)?;
+    let (high, low) = bytes.split_at(16);
+    if high.iter().any(|&b| b != 0) {
+        return None;
     }
+    Some(u128::from_be_bytes(low.try_into().ok()?))
 }
 
 /// Parse one scalar syscall value of `kind`.  The error is the reason,
@@ -243,16 +376,12 @@ fn parse_unsigned(value: &str) -> Option<u128> {
 fn parse_syscall_scalar(kind: &str, value: &str) -> std::result::Result<SyscallValue, String> {
     let not = |what: &str| format!("{value:?} is not {what}");
     match kind {
-        "address" => {
-            let bare = value.strip_prefix("0x").unwrap_or(value);
-            if bare.is_empty() || bare.len() > 64 || !bare.chars().all(|c| c.is_ascii_hexdigit()) {
-                return Err(not("an address"));
+        "address" => match u256_bytes(value) {
+            Some(bytes) if bytes < CONTRACT_ADDRESS_BOUND => {
+                Ok(SyscallValue::Address(format!("0x{}", hex(&bytes))))
             }
-            Ok(SyscallValue::Address(format!(
-                "0x{:0>64}",
-                bare.to_ascii_lowercase()
-            )))
-        }
+            _ => Err(not("an address")),
+        },
         "u64" => parse_unsigned(value)
             .and_then(|v| u64::try_from(v).ok())
             .map(SyscallValue::U64)
@@ -265,7 +394,10 @@ fn parse_syscall_scalar(kind: &str, value: &str) -> std::result::Result<SyscallV
             "false" | "0" => Ok(SyscallValue::Bool(false)),
             _ => Err(not("a bool")),
         },
-        "felt252" => Ok(SyscallValue::Felt(value.to_string())),
+        "felt252" => match felt_bytes(value) {
+            Some(_) => Ok(SyscallValue::Felt(value.to_string())),
+            None => Err(not("a felt252")),
+        },
         _ => Ok(SyscallValue::Other(value.to_string())),
     }
 }
@@ -285,6 +417,9 @@ fn parse_syscall_return(entry: &TraceEntry) -> Result<SyscallValue> {
         return Err(eyre!("not a syscall entry: {entry:?}"));
     };
     if return_kind != "struct" {
+        if return_value.is_empty() {
+            return Err(eyre!("syscall {name}: no return_value"));
+        }
         return parse_syscall_scalar(return_kind, return_value)
             .map_err(|reason| eyre!("syscall {name}: {reason}"));
     }
@@ -551,8 +686,9 @@ pub fn convert_snforge_trace(entries: &[TraceEntry]) -> Vec<TraceEvent> {
                 name,
                 return_kind,
                 return_value,
+                return_type,
+                return_fields,
                 args,
-                ..
             } => {
                 // Mirror the contract_call / storage_* shape: emit a
                 // Step + Call + Variable(return) + Return triple.  The
@@ -572,9 +708,20 @@ pub fn convert_snforge_trace(entries: &[TraceEntry]) -> Vec<TraceEvent> {
                     name: "return_kind".to_string(),
                     value: return_kind.clone(),
                 });
+                // A struct return has no `return_value` of its own: show
+                // its fields.
+                let value = if return_kind == "struct" {
+                    let fields: Vec<String> = return_fields
+                        .iter()
+                        .map(|f| format!("{}: {}", f.name, f.value))
+                        .collect();
+                    format!("{return_type} {{ {} }}", fields.join(", "))
+                } else {
+                    return_value.clone()
+                };
                 events.push(TraceEvent::Variable {
                     name: "return_value".to_string(),
-                    value: return_value.clone(),
+                    value,
                 });
                 events.push(TraceEvent::Return);
             }
@@ -587,9 +734,12 @@ pub fn convert_snforge_trace(entries: &[TraceEntry]) -> Vec<TraceEvent> {
                 events.push(TraceEvent::Call {
                     name: format!("{}::send_message_to_l1_syscall", from_address),
                 });
+                // The 20-byte form, as the writer records it; this
+                // converter does not validate, so a malformed address
+                // is passed through as it is.
                 events.push(TraceEvent::Variable {
                     name: "to_address".to_string(),
-                    value: to_address.clone(),
+                    value: eth_address_20_bytes(to_address).unwrap_or_else(|_| to_address.clone()),
                 });
                 events.push(TraceEvent::Variable {
                     name: "payload".to_string(),
@@ -621,21 +771,9 @@ pub fn write_starknet_trace(
     entries: &[TraceEntry],
     out_dir: &Path,
 ) -> Result<()> {
-    // Refuse a trace whose L1 messages do not go to an Ethereum address,
-    // or whose syscall returns do not parse as their declared kinds,
-    // before any output is created, so a bad trace leaves no partial
-    // recording behind.
-    for entry in entries {
-        match entry {
-            TraceEntry::L1Message { to_address, .. } => {
-                eth_address_20_bytes(to_address)?;
-            }
-            TraceEntry::Syscall { .. } => {
-                parse_syscall_return(entry)?;
-            }
-            _ => {}
-        }
-    }
+    // Refuse a malformed trace before any output is created, so a bad
+    // trace leaves no partial recording behind.
+    validate_snforge_entries(entries)?;
 
     let program_str = trace_path.to_string_lossy();
     // CTFS-only.  Pre-2026-05-08 this function took a format parameter
@@ -1991,11 +2129,56 @@ mod tests {
                 },
                 TraceEvent::Variable {
                     name: "to_address".to_string(),
-                    value: "0x1234".to_string()
+                    value: "0x0000000000000000000000000000000000001234".to_string()
                 },
                 TraceEvent::Variable {
                     name: "payload".to_string(),
                     value: "[0x0, 7]".to_string()
+                },
+                TraceEvent::Return,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_convert_struct_syscall_keeps_its_fields() {
+        let entries = vec![TraceEntry::Syscall {
+            name: "get_block_info".to_string(),
+            return_kind: "struct".to_string(),
+            return_value: String::new(),
+            return_type: "BlockInfo".to_string(),
+            return_fields: vec![
+                SyscallField {
+                    name: "block_number".to_string(),
+                    kind: "u64".to_string(),
+                    value: "812345".to_string(),
+                },
+                SyscallField {
+                    name: "sequencer_address".to_string(),
+                    kind: "address".to_string(),
+                    value: "0x1176".to_string(),
+                },
+            ],
+            args: vec![],
+        }];
+
+        let events = convert_snforge_trace(&entries);
+
+        assert_eq!(
+            events,
+            vec![
+                TraceEvent::Step { line: 1 },
+                TraceEvent::Call {
+                    name: "get_block_info".to_string()
+                },
+                TraceEvent::Variable {
+                    name: "return_kind".to_string(),
+                    value: "struct".to_string()
+                },
+                TraceEvent::Variable {
+                    name: "return_value".to_string(),
+                    value: "BlockInfo { block_number: 812345, sequencer_address: 0x1176 }"
+                        .to_string()
                 },
                 TraceEvent::Return,
             ]
@@ -2057,6 +2240,74 @@ mod tests {
             parse_syscall_scalar("weird", "x"),
             Ok(SyscallValue::Other("x".to_string()))
         );
+        // Decimal is decimal for every kind, addresses included.
+        assert_eq!(
+            parse_syscall_scalar("address", "4660"),
+            Ok(SyscallValue::Address(format!("0x{:0>64}", "1234")))
+        );
+        // A contract address is below 2**251 - 256.
+        assert_eq!(
+            parse_syscall_scalar(
+                "address",
+                "0x7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff00"
+            ),
+            Err(
+                "\"0x7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff00\" \
+                 is not an address"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            parse_syscall_scalar("u64", "+5"),
+            Err("\"+5\" is not a u64".to_string())
+        );
+        assert_eq!(
+            parse_syscall_scalar("felt252", "0x534e5f4d41494e"),
+            Ok(SyscallValue::Felt("0x534e5f4d41494e".to_string()))
+        );
+        assert_eq!(
+            parse_syscall_scalar("felt252", "zz"),
+            Err("\"zz\" is not a felt252".to_string())
+        );
+    }
+
+    #[test]
+    fn test_felt_bytes() {
+        let felt = |hex: &str| {
+            let mut b = [0u8; 32];
+            let digits = format!("{hex:0>64}");
+            for (i, byte) in b.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&digits[2 * i..2 * i + 2], 16).unwrap();
+            }
+            b
+        };
+        assert_eq!(felt_bytes("0x10"), Some(felt("10")));
+        assert_eq!(felt_bytes("0X10"), Some(felt("10")));
+        assert_eq!(felt_bytes("16"), Some(felt("10")));
+        assert_eq!(felt_bytes("0"), Some(felt("0")));
+        // P - 1 is the largest felt; P is not one.
+        let p_minus_1 = "0x0800000000000011000000000000000000000000000000000000000000000000";
+        assert_eq!(
+            felt_bytes(p_minus_1),
+            Some(felt(
+                "800000000000011000000000000000000000000000000000000000000000000"
+            ))
+        );
+        assert_eq!(
+            felt_bytes(
+                "3618502788666131213697322783095070105623107215331596699973092056135872020481"
+            ),
+            None,
+            "P in decimal"
+        );
+        assert_eq!(
+            felt_bytes("0x800000000000011000000000000000000000000000000000000000000000001"),
+            None,
+            "P in hex"
+        );
+        for bad in ["", "0x", "+1", "-1", "1.5", "0xg", "ten", " 1"] {
+            assert_eq!(felt_bytes(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
@@ -2078,6 +2329,19 @@ mod tests {
             eth_address_20_bytes("0x0").unwrap(),
             "0x0000000000000000000000000000000000000000"
         );
+        // Without `0x` the address is decimal, as every felt in the trace.
+        assert_eq!(
+            eth_address_20_bytes("4660").unwrap(),
+            "0x0000000000000000000000000000000000001234"
+        );
+        assert_eq!(
+            eth_address_20_bytes("1461501637330902918203684832716283019655932542975").unwrap(),
+            "0xffffffffffffffffffffffffffffffffffffffff",
+            "2**160 - 1"
+        );
+        for bad in ["1461501637330902918203684832716283019655932542976", "+4660"] {
+            assert!(eth_address_20_bytes(bad).is_err(), "{bad}");
+        }
         // Wider than 160 bits, not hex, or no digits: refused.
         for bad in [
             "0x1ae0ee0a63a2ce6baeeffe56e7714fb4efe48d419",

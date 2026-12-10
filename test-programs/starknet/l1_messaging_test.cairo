@@ -13,7 +13,6 @@
 // (operation tag, recipient, amount); `ping` sends a one-felt payload to an
 // L1 address whose leading bytes are zero, which the recorder must pad to
 // the 20-byte form.
-use starknet::EthAddress;
 
 #[starknet::interface]
 trait IBridge<TContractState> {
