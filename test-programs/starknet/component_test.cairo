@@ -10,9 +10,11 @@
 // At trace time the component's functions surface under their
 // module-qualified path (e.g. `ownable_component::transfer_ownership`)
 // rather than under the host contract's flat selector namespace, and
-// the component's storage reads / writes carry the component path in
-// the storage key so consumers can distinguish a host-level slot from
-// a component-embedded slot at the same physical storage offset.
+// the component's storage reads / writes name the member by the host's
+// substorage path (`ownable::owner`, from `storage: ownable` below) so
+// consumers can tell a component-embedded member from a host-level
+// one.  Under `#[substorage(v0)]` the member's slot is
+// `sn_keccak("owner")`: the host prefix is in the name, not the slot.
 //
 // The recorder doesn't compile this source through the Sierra/CASM
 // pipeline — `#[starknet::contract]` / `component!()` requires the
@@ -22,7 +24,8 @@
 // `starknet::write_starknet_trace`, which already emits Call/Return
 // frames named `<contract>::<selector>` and StorageRead /
 // StorageWrite tagged io_events — the strict pin asserts that the
-// component-prefixed selector / key strings flow through unchanged.
+// component-prefixed selectors and host-prefixed storage keys flow
+// through unchanged.
 
 #[starknet::interface]
 trait IOwnable<TContractState> {

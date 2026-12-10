@@ -12,7 +12,8 @@
     {
       "type": "storage_read",
       "contract": "0xc0de",
-      "key": "ownable_component::owner",
+      "key": "ownable::owner",
+      "address": "0x2016836a56b71f0d02689e69e326f4f4c1b9057164ef592671cf0d37c8040c0",
       "value": "0xa11ce"
     },
     {
@@ -25,7 +26,8 @@
     {
       "type": "storage_write",
       "contract": "0xc0de",
-      "key": "ownable_component::owner",
+      "key": "ownable::owner",
+      "address": "0x2016836a56b71f0d02689e69e326f4f4c1b9057164ef592671cf0d37c8040c0",
       "old_value": "0xa11ce",
       "new_value": "0xb0b"
     }

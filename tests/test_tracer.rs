@@ -5371,10 +5371,11 @@ fn test_visibility_decorators_test_via_ct_print_full() {
 /// and every component-internal call surfaces with the component's
 /// module path baked into the selector
 /// (`ownable_component::transfer_ownership`).  The component's
-/// storage reads / writes carry the component path in the storage
-/// key (`ownable_component::owner`) so consumers can distinguish a
-/// host-level slot from a component-embedded slot at the same
-/// physical storage offset.
+/// storage reads / writes name the member by the host's substorage
+/// path (`ownable::owner`, from `component!(..., storage: ownable)`),
+/// so consumers can tell a component-embedded member from a host-level
+/// one; the slot itself (`sn_keccak("owner")` under
+/// `#[substorage(v0)]`) carries no host prefix.
 #[test]
 fn test_component_test_via_ct_print_full() {
     let ct_print = require_ct_print("test_component_test_via_ct_print_full");
@@ -5467,8 +5468,8 @@ fn test_component_test_via_ct_print_full() {
     // ----- io_event sequence -----------------------------------------
     // The two storage entries surface as Read+Write tagged io_events
     // whose `text` field carries `<contract>:<key>=<value(s)>` —
-    // pinning that the component-prefixed key flows through the
-    // storage io_event content unchanged.
+    // pinning that the host-prefixed key flows through the storage
+    // io_event content unchanged.
     let io_events: Vec<&serde_json::Value> = events.iter().filter(|e| e["kind"] == "io").collect();
     assert_eq!(io_events.len(), 2);
     let io_pairs: Vec<(String, String)> = io_events
@@ -5485,11 +5486,11 @@ fn test_component_test_via_ct_print_full() {
         vec![
             (
                 "Read".to_string(),
-                "0xc0de:ownable_component::owner=0xa11ce".to_string(),
+                "0xc0de:ownable::owner=0xa11ce".to_string(),
             ),
             (
                 "Write".to_string(),
-                "0xc0de:ownable_component::owner=0xa11ce->0xb0b".to_string(),
+                "0xc0de:ownable::owner=0xa11ce->0xb0b".to_string(),
             ),
         ]
     );
@@ -5499,8 +5500,9 @@ fn test_component_test_via_ct_print_full() {
     // values so a regression that drops the component prefix from
     // either the selector or the storage key fails here loudly.  Only
     // the component-internal selectors / keys are exercised in this
-    // fixture — both contract_calls and the storage entries carry
-    // the `ownable_component::owner` shape.
+    // fixture — the contract_calls carry the component module path
+    // (`ownable_component::...`) and the storage entries the host's
+    // substorage path (`ownable::owner`).
     let key_or_selector: Vec<(String, String)> = events
         .iter()
         .filter(|e| e["kind"] == "call_entry")
@@ -5537,7 +5539,7 @@ fn test_component_test_via_ct_print_full() {
             ),
             (
                 "0xc0de::storage_read".to_string(),
-                "ownable_component::owner".to_string(),
+                "ownable::owner".to_string(),
             ),
             (
                 "0xc0de::ownable_component::transfer_ownership".to_string(),
@@ -5545,7 +5547,7 @@ fn test_component_test_via_ct_print_full() {
             ),
             (
                 "0xc0de::storage_write".to_string(),
-                "ownable_component::owner".to_string(),
+                "ownable::owner".to_string(),
             ),
         ]
     );
@@ -8192,4 +8194,119 @@ fn test_panic_with_felt252_direct_test_trace_ends_at_panic() {
     let io = &events[last_step + 1];
     assert_eq!(io["io_kind"].as_str(), Some("Error"));
     assert_eq!(io["metadata"].as_str(), Some("CairoPanic"));
+}
+
+/// Convert `test-programs/starknet/<json>` and return its
+/// `ct-print --full --strip-paths` dump.
+fn starknet_full_dump(test_name: &str, json: &str) -> serde_json::Value {
+    let ct_print = require_ct_print(test_name);
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp_dir.path().join("traces");
+    let trace_path = starknet_test_dir().join(json);
+    let entries = codetracer_cairo_recorder::starknet::parse_snforge_trace(&trace_path)
+        .expect("parse snforge trace");
+    codetracer_cairo_recorder::starknet::write_starknet_trace(&trace_path, &entries, &out_dir)
+        .expect("write_starknet_trace should succeed");
+    let ct_files = ct_files_in(&out_dir);
+    assert_eq!(ct_files.len(), 1, "one .ct container in {out_dir:?}");
+    let output = Command::new(&ct_print)
+        .args(["--full", "--strip-paths"])
+        .arg(&ct_files[0])
+        .output()
+        .expect("failed to run ct-print --full");
+    assert!(
+        output.status.success(),
+        "ct-print --full: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("ct-print --full JSON")
+}
+
+/// A component embedded in a host contract: the component's storage
+/// member is named by the host's substorage path (`ownable::owner`, from
+/// `component!(path: ownable_component, storage: ownable, ...)`), while
+/// the component's own functions keep the component module path in their
+/// qualified names.  With `#[substorage(v0)]` the member's slot is
+/// `sn_keccak("owner")`: the host prefix is in the name, not in the slot.
+#[test]
+fn test_component_test_component_storage_path_visible() {
+    let doc = starknet_full_dump(
+        "test_component_test_component_storage_path_visible",
+        "component_test_trace.json",
+    );
+    let functions: Vec<&str> = doc["functions"]
+        .as_array()
+        .expect("functions")
+        .iter()
+        .map(|f| f.as_str().expect("function"))
+        .collect();
+    assert_eq!(
+        functions,
+        vec![
+            "<toplevel>",
+            "0xc0de::ownable_component::owner",
+            "0xc0de::storage_read",
+            "0xc0de::ownable_component::transfer_ownership",
+            "0xc0de::storage_write",
+        ]
+    );
+    let events = doc["events"].as_array().expect("events");
+    let io: Vec<(&str, &str)> = events
+        .iter()
+        .filter(|e| e["kind"] == "io")
+        .map(|e| {
+            (
+                e["io_kind"].as_str().expect("io_kind"),
+                e["text"].as_str().expect("text"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        io,
+        vec![
+            ("Read", "0xc0de:ownable::owner=0xa11ce"),
+            ("Write", "0xc0de:ownable::owner=0xa11ce->0xb0b"),
+        ]
+    );
+    let storage_args: Vec<Vec<(String, String)>> = events
+        .iter()
+        .filter(|e| {
+            e["kind"] == "call_entry"
+                && e["function"].as_str().is_some_and(|f| {
+                    f.ends_with("::storage_read") || f.ends_with("::storage_write")
+                })
+        })
+        .map(|e| {
+            e["args"]
+                .as_array()
+                .expect("args")
+                .iter()
+                .filter(|a| a["varname"] == "key" || a["varname"] == "address")
+                .map(|a| {
+                    // The key is a String record, the slot a Raw
+                    // `StorageAddress`.
+                    let v = &a["value"];
+                    let shown = match v["kind"].as_str() {
+                        Some("String") => v["text"].as_str(),
+                        Some("Raw") => v["r"].as_str(),
+                        _ => None,
+                    };
+                    (
+                        a["varname"].as_str().expect("varname").to_string(),
+                        format!(
+                            "{}:{}",
+                            v["kind"].as_str().unwrap_or("?"),
+                            shown.expect("value")
+                        ),
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    let slot = "0x02016836a56b71f0d02689e69e326f4f4c1b9057164ef592671cf0d37c8040c0";
+    let named = vec![
+        ("key".to_string(), "String:ownable::owner".to_string()),
+        ("address".to_string(), format!("Raw:{slot}")),
+    ];
+    assert_eq!(storage_args, vec![named.clone(), named]);
 }
