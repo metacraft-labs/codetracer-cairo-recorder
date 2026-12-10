@@ -6653,7 +6653,9 @@ fn test_struct_test_uses_struct_value_record() {
 
     // Every recorded value of `origin` / `shift`, in step order, with its
     // type resolved through the type table.
-    let mut structs: Vec<(String, String, String, Vec<(String, i64)>)> = Vec::new();
+    // (name, value kind, type name, [(field type name, field value)])
+    type StructSeen = (String, String, String, Vec<(String, i64)>);
+    let mut structs: Vec<StructSeen> = Vec::new();
     for ev in doc["events"].as_array().expect("events array") {
         if ev["kind"] != "step" {
             continue;
@@ -6842,7 +6844,8 @@ fn test_ecdsa_test_signature_verify_recorded() {
 
     // (function, [(arg name, arg type, arg value)], (return kind, return type, b))
     type Arg = (String, String, String);
-    let mut calls: Vec<(String, Vec<Arg>, (String, String, bool))> = Vec::new();
+    type CallSeen = (String, Vec<Arg>, (String, String, bool));
+    let mut calls: Vec<CallSeen> = Vec::new();
     let events = doc["events"].as_array().expect("events array");
     for entry in events.iter().filter(|e| e["kind"] == "call_entry") {
         if entry["function"] == "<toplevel>" {
