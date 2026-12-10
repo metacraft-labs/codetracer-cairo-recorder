@@ -75,13 +75,42 @@ fn test_cairo_native_trace_dump() {
     .map(|(k, v)| (k.to_string(), v))
     .collect();
     assert_eq!(values, expected);
-    // Each variable shows only once it has been assigned: `sum_val` is not
-    // visible at the step for line 3, which runs before it exists.
+    // A variable shows only once it has been assigned: the first step on
+    // line 4 (`let sum_val = a + b;`) runs before the addition, so `sum_val`
+    // is not among its variables, while `a` and `b` are.
+    let steps: Vec<&serde_json::Value> = events(&doc)
+        .iter()
+        .filter(|e| e["kind"] == "step")
+        .collect();
+    let names = |e: &serde_json::Value| -> Vec<String> {
+        e["vars"]
+            .as_array()
+            .map(|vs| {
+                vs.iter()
+                    .map(|v| v["varname"].as_str().unwrap().to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let first_on_4 = steps
+        .iter()
+        .position(|e| e["line"] == 4)
+        .expect("a step on line 4");
+    for e in &steps[..=first_on_4] {
+        assert!(
+            !names(e).contains(&"sum_val".to_string()),
+            "sum_val visible before it is assigned: {e}"
+        );
+    }
+    assert!(names(steps[first_on_4]).contains(&"a".to_string()));
+    assert!(names(steps[first_on_4]).contains(&"b".to_string()));
     let vars = step_vars(&doc);
     assert!(
-        !vars.iter().any(|(n, v)| n == "sum_val" && *v != Some(42)),
-        "sum_val took a value other than 42: {vars:?}"
+        vars.iter().any(|(n, _)| n == "sum_val")
+            && vars.iter().all(|(n, v)| n != "sum_val" || *v == Some(42)),
+        "sum_val must appear, and only as 42: {vars:?}"
     );
+    assert_no_repeated_positions(&doc);
 
     let returns = return_values(&doc);
     assert_eq!(
@@ -93,6 +122,22 @@ fn test_cairo_native_trace_dump() {
         tuple_ints(&returns[1]),
         [10, 32, 42, 84, 94],
         "main's return"
+    );
+
+    // sierra-emu records the same program identically.
+    let emu_dir = tempfile::tempdir().unwrap();
+    let emu = record(
+        &recorder_program("flow_test.cairo"),
+        emu_dir.path(),
+        Backend::SierraEmu,
+    )
+    .expect("record flow_test with sierra-emu");
+    assert_eq!(emu.steps, conv.steps, "steps differ between backends");
+    assert_eq!(emu.stats, conv.stats, "statistics differ between backends");
+    assert_eq!(
+        ct_print_full(&emu.ct_file),
+        doc,
+        "recordings differ between backends"
     );
 
     // --- nested_calls: a call tree three deep ---------------------------------

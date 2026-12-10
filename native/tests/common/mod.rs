@@ -96,6 +96,47 @@ pub fn step_vars(doc: &Value) -> Vec<(String, Option<i64>)> {
         .collect()
 }
 
+/// Every `(name, value kind)` attached to steps, in order.
+pub fn step_var_kinds(doc: &Value) -> Vec<(String, String)> {
+    events(doc)
+        .iter()
+        .filter(|e| e["kind"] == "step")
+        .flat_map(|e| e["vars"].as_array().cloned().unwrap_or_default())
+        .map(|v| {
+            (
+                v["varname"].as_str().expect("varname").to_string(),
+                v["value"]["kind"].as_str().expect("value.kind").to_string(),
+            )
+        })
+        .collect()
+}
+
+/// Within a frame, no two consecutive steps sit at the same `(line, column)`:
+/// a user who steps once must move. (A call or return between two steps
+/// changes the frame, and the callee's first step or the caller's resumed
+/// one may well sit where the last step did.)
+pub fn assert_no_repeated_positions(doc: &Value) {
+    let mut previous: Option<(i64, Option<i64>)> = None;
+    let mut repeats = Vec::new();
+    for (i, e) in events(doc).iter().enumerate() {
+        match e["kind"].as_str() {
+            Some("step") => {
+                let here = (e["line"].as_i64().expect("step.line"), e["column"].as_i64());
+                if previous == Some(here) {
+                    repeats.push((i, here));
+                }
+                previous = Some(here);
+            }
+            Some("call_entry") | Some("call_exit") => previous = None,
+            _ => {}
+        }
+    }
+    assert!(
+        repeats.is_empty(),
+        "steps repeating the previous position (event index, position): {repeats:?}"
+    );
+}
+
 /// The last value each variable took.
 pub fn final_values(doc: &Value) -> std::collections::BTreeMap<String, i64> {
     let mut m = std::collections::BTreeMap::new();

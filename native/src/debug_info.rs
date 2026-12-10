@@ -144,14 +144,15 @@ impl SierraSourceMap {
     }
 
     /// The location a step at this statement is shown at: the innermost
-    /// location that lies in `user_file` and is not a macro expansion (code
-    /// inlined from user functions shows at its own line, not the call site).
+    /// location that lies in `user_file`. Code expanded from a macro
+    /// (`assert!`, `array!`, ...) is marked `is_macro` but already placed at
+    /// the macro's call site in the user's file, so it steps on that line.
     /// `None` when the statement has no location in that file (corelib code,
     /// or compiler-generated statements).
     pub fn user_location(&self, idx: usize, user_file: &Path) -> Option<&CodeLocation> {
         self.statement_locations(idx)
             .iter()
-            .find(|loc| !loc.is_macro && loc.file == user_file)
+            .find(|loc| loc.file == user_file)
     }
 
     pub fn function(&self, function_id: u64) -> Option<&FunctionInfo> {

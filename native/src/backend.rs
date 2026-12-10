@@ -72,7 +72,50 @@ pub struct NativeRun {
 
 static NEXT_TRACE_ID: AtomicU64 = AtomicU64::new(1);
 
+fn holds_array(value: &Value) -> bool {
+    match value {
+        Value::Array { .. } => true,
+        Value::Struct(fields) => fields.iter().any(holds_array),
+        Value::Enum { payload, .. } => holds_array(payload),
+        Value::FeltDict { data, .. } | Value::FeltDictEntry { data, .. } => {
+            data.values().any(holds_array)
+        }
+        Value::IntRange { x, y } => holds_array(x) || holds_array(y),
+        _ => false,
+    }
+}
+
+/// Cairo Native 0.9.0-rc.6's trace dump crashes the process (SIGSEGV in its
+/// `value_from_ptr`) when a live variable is an array, or contains one: it
+/// reads the array's data pointer through one indirection too many. A
+/// sierra-emu run, whose trace equals the native one statement for statement,
+/// shows beforehand whether any statement will have an array live; such a run
+/// is refused instead of crashing the recorder.
+fn refuse_native_arrays(program: &Program, entry: &FunctionId) -> Result<()> {
+    let function = program
+        .funcs
+        .iter()
+        .find(|f| f.id == *entry)
+        .ok_or_else(|| eyre!("no function {entry}"))?;
+    let mut array_at = None;
+    run_sierra_emu_with_hook(&Arc::new(program.clone()), function, |idx, state| {
+        if array_at.is_none() && state.values().any(holds_array) {
+            array_at = Some(idx.0);
+        }
+    });
+    match array_at {
+        None => Ok(()),
+        Some(idx) => Err(eyre!(
+            "Cairo Native's trace dump cannot record this run: an array is live at Sierra \
+             statement {idx}, and cairo-native 0.9.0-rc.6 crashes decoding arrays; \
+             record it with the sierra-emu backend"
+        )),
+    }
+}
+
 /// Compile `program` with Cairo Native and run `entry` with the trace dump on.
+/// Runs in which an array would be live are refused (see
+/// [`refuse_native_arrays`]).
 /// With `keep_debug_info`, also keep the module's printed MLIR locations and
 /// an object file of it (for inspecting what debug info native code carries).
 pub fn run_native(
@@ -80,6 +123,7 @@ pub fn run_native(
     entry: &FunctionId,
     keep_debug_info: bool,
 ) -> Result<NativeRun> {
+    refuse_native_arrays(program, entry)?;
     let registry = ProgramRegistry::new(program).map_err(|e| eyre!("registry: {e}"))?;
 
     let t0 = Instant::now();

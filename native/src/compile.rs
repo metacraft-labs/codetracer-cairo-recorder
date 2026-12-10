@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use cairo_lang_compiler::db::RootDatabase;
+use cairo_lang_compiler::diagnostics::DiagnosticsReporter;
 use cairo_lang_compiler::project::setup_project;
 use cairo_lang_compiler::CompilerConfig;
 use cairo_lang_filesystem::db::init_dev_corelib;
@@ -71,6 +72,9 @@ pub fn compile_cairo_file(source: &Path) -> Result<CompiledProgram> {
         &db,
         crate_ids,
         CompilerConfig {
+            // Errors fail the compilation; warnings (an unused variable) are
+            // printed and do not.
+            diagnostics_reporter: DiagnosticsReporter::stderr().allow_warnings(),
             replace_ids: true,
             add_statements_code_locations: true,
             add_functions_debug_info: true,

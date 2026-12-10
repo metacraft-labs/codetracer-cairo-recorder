@@ -12,7 +12,7 @@
 
 mod common;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use cairo_lang_sierra::program::Program;
@@ -209,18 +209,43 @@ fn test_cairo_native_feasibility() {
     let info = compiled.source_map.function(compute.id.id).unwrap();
     let names: BTreeSet<&str> = info.variables.values().map(String::as_str).collect();
     assert_eq!(names, BTreeSet::from(["a", "b", "c", "d"]));
-    let native_ids: HashSet<u64> = native
+    // compute's statements run from its entry point to the next function's.
+    let compute_start = compute.entry_point.0;
+    let compute_end = program
+        .funcs
+        .iter()
+        .map(|f| f.entry_point.0)
+        .filter(|e| *e > compute_start)
+        .min()
+        .unwrap_or(program.statements.len());
+    // Within compute, each id the debug info names holds that variable's
+    // value in the native state, and nothing else.
+    let expected = BTreeMap::from([("a", 1u64), ("b", 3), ("c", 11), ("d", 111)]);
+    let mut seen: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for state in native
         .trace
         .states
         .iter()
-        .flat_map(|s| s.items.keys().copied())
-        .collect();
-    for (var, name) in &info.variables {
-        assert!(
-            native_ids.contains(var),
-            "Sierra variable {var} (`{name}`) never appears in the native state"
-        );
+        .filter(|s| (compute_start..compute_end).contains(&s.statement_idx.0))
+    {
+        for (var, name) in &info.variables {
+            if let Some(value) = state.items.get(var) {
+                let felt = match value {
+                    sierra_emu::Value::Felt(f) => f.to_string(),
+                    other => panic!("`{name}` (var {var}) is not a felt252: {other:?}"),
+                };
+                seen.entry(name.as_str()).or_default().insert(felt);
+            }
+        }
     }
+    let expected: BTreeMap<&str, BTreeSet<String>> = expected
+        .into_iter()
+        .map(|(n, v)| (n, BTreeSet::from([v.to_string()])))
+        .collect();
+    assert_eq!(
+        seen, expected,
+        "values the native state holds under compute's named variable ids"
+    );
 
     // --- 4. The same holds for the DWARF of native object code -------------
     // The module compiled without optimisation, its line table read by LLVM's

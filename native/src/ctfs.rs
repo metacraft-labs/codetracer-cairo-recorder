@@ -70,10 +70,16 @@ pub struct Conversion {
     pub ct_file: PathBuf,
 }
 
-struct Frame {
+struct Frame<'a> {
     function: FunctionId,
     user: bool,
     last_position: Option<(usize, usize)>,
+    /// The last value each named Cairo variable of the frame held. Sierra
+    /// consumes a variable's last copy where it is last used (a tuple
+    /// construction, a call), but the Cairo variable keeps its value until
+    /// the frame ends: a `let` is immutable, and a `mut` reassignment is a
+    /// new Sierra variable with the same name.
+    locals: BTreeMap<&'a str, (u64, &'a Value)>,
 }
 
 /// Lazily registered type ids.
@@ -174,6 +180,103 @@ fn to_value_record(writer: &mut dyn TraceWriter, types: &mut Types, value: &Valu
     }
 }
 
+/// The ids of the program's `PanicResult` types. A value's type is looked up
+/// by id: type ids compare by number only, and Cairo Native's trace dump
+/// builds them without the debug names that sierra-emu's carry.
+fn panic_result_types(program: &Program) -> std::collections::HashSet<u64> {
+    program
+        .type_declarations
+        .iter()
+        .filter(|d| {
+            d.id.debug_name
+                .as_ref()
+                .is_some_and(|n| n.starts_with("core::panics::PanicResult"))
+        })
+        .map(|d| d.id.id)
+        .collect()
+}
+
+fn is_panic_result(value: &Value, panic_types: &std::collections::HashSet<u64>) -> bool {
+    matches!(value, Value::Enum { self_ty, .. } if panic_types.contains(&self_ty.id))
+}
+
+/// The value a successful panicking function returned: `PanicResult::Ok`'s
+/// payload, a one-field struct unwrapped. A panic (`Err`) stays as it is.
+fn unwrap_ok<'v>(value: &'v Value, panic_types: &std::collections::HashSet<u64>) -> &'v Value {
+    match value {
+        Value::Enum {
+            index: 0, payload, ..
+        } if is_panic_result(value, panic_types) => match &**payload {
+            Value::Struct(fields) if fields.len() == 1 => &fields[0],
+            other => other,
+        },
+        other => other,
+    }
+}
+
+/// `(function id, variable id)` of every Sierra variable that has a builtin
+/// type, from the functions' parameters and the libfuncs' result signatures.
+fn builtin_variables(
+    program: &Program,
+    registry: &ProgramRegistry<CoreType, CoreLibfunc>,
+) -> Result<std::collections::HashSet<(u64, u64)>> {
+    let mut entries: Vec<(usize, u64)> = program
+        .funcs
+        .iter()
+        .map(|f| (f.entry_point.0, f.id.id))
+        .collect();
+    entries.sort();
+    let mut out = std::collections::HashSet::new();
+    for f in &program.funcs {
+        for p in &f.params {
+            if is_builtin(registry, &p.ty) {
+                out.insert((f.id.id, p.id.id));
+            }
+        }
+    }
+    for (k, (start, fid)) in entries.iter().enumerate() {
+        let end = entries
+            .get(k + 1)
+            .map(|e| e.0)
+            .unwrap_or(program.statements.len());
+        for st in &program.statements[*start..end] {
+            let Statement::Invocation(inv) = st else {
+                continue;
+            };
+            let libfunc = registry
+                .get_libfunc(&inv.libfunc_id)
+                .map_err(|e| eyre!("libfunc {}: {e}", inv.libfunc_id))?;
+            let signatures =
+                cairo_lang_sierra::extensions::ConcreteLibfunc::branch_signatures(libfunc);
+            for (branch, sig) in inv.branches.iter().zip(signatures) {
+                for (var, out_var) in branch.results.iter().zip(&sig.vars) {
+                    if is_builtin(registry, &out_var.ty) {
+                        out.insert((*fid, var.id));
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `f` is a function the compiler generated for a loop: it is named
+/// after the enclosing function with the loop's span, `name[start-end]`.
+fn is_loop_function(f: &FunctionId) -> bool {
+    let Some(name) = f.debug_name.as_deref() else {
+        return false;
+    };
+    let Some(span) = name.strip_suffix(']').and_then(|n| n.rsplit_once('[')) else {
+        return false;
+    };
+    span.1.split_once('-').is_some_and(|(a, b)| {
+        !a.is_empty()
+            && !b.is_empty()
+            && a.bytes().all(|c| c.is_ascii_digit())
+            && b.bytes().all(|c| c.is_ascii_digit())
+    })
+}
+
 fn is_builtin(
     registry: &ProgramRegistry<CoreType, CoreLibfunc>,
     ty: &cairo_lang_sierra::ids::ConcreteTypeId,
@@ -238,18 +341,24 @@ pub fn write_ctfs(
     let registry: ProgramRegistry<CoreType, CoreLibfunc> =
         ProgramRegistry::new(program).map_err(|e| eyre!("registry: {e}"))?;
 
-    // function_call<F> libfuncs -> F; every libfunc -> its generic name.
+    // function_call<F> / coupon_call<F> libfuncs -> F (both run F's body and
+    // return to the next statement); every libfunc -> its generic name.
     let mut call_targets: HashMap<u64, FunctionId> = HashMap::new();
     let mut libfunc_generic: HashMap<u64, String> = HashMap::new();
     for decl in &program.libfunc_declarations {
         libfunc_generic.insert(decl.id.id, decl.long_id.generic_id.0.to_string());
-        if decl.long_id.generic_id.0 == "function_call" {
+        if matches!(
+            decl.long_id.generic_id.0.as_str(),
+            "function_call" | "coupon_call"
+        ) {
             if let Some(GenericArg::UserFunc(f)) = decl.long_id.generic_args.first() {
                 call_targets.insert(decl.id.id, f.clone());
             }
         }
     }
     let functions: HashMap<u64, &Function> = program.funcs.iter().map(|f| (f.id.id, f)).collect();
+    let builtin_vars = builtin_variables(program, &registry)?;
+    let panic_types = panic_result_types(program);
     let is_user = |f: &FunctionId| map.function(f.id).is_some_and(|i| i.file == user_file);
     let function_name = |f: &FunctionId| {
         f.debug_name
@@ -266,6 +375,7 @@ pub fn write_ctfs(
     std::fs::create_dir_all(out_dir)?;
     let before = ct_files(out_dir)?;
     let source_text = std::fs::read_to_string(user_file)?;
+    let source_lines: Vec<&str> = source_text.split('\n').collect();
     let mut writer = create_trace_writer(
         &user_file.to_string_lossy(),
         &[],
@@ -302,6 +412,7 @@ pub fn write_ctfs(
             function: f.clone(),
             user,
             last_position: None,
+            locals: BTreeMap::new(),
         });
     };
 
@@ -316,6 +427,31 @@ pub fn write_ctfs(
 
         if frame.user {
             stats.user_statements += 1;
+            // The live variables that hold a named Cairo variable; when
+            // several Sierra copies of one variable are live, the newest
+            // (highest id) wins. A `PanicResult` is never shown: it is the
+            // not yet unwrapped result of a panicking operation (`i + 1` on
+            // a u32), which the compiler attributes to the variable being
+            // assigned, not a value of it. Implicits (gas, range check, ...)
+            // are results of the call that assigns the variable too, and are
+            // attributed to it.
+            if let Some(info) = map.function(frame.function.id) {
+                let mut live: BTreeMap<&str, (u64, &Value)> = BTreeMap::new();
+                for (var, value) in &state.items {
+                    if is_panic_result(value, &panic_types)
+                        || builtin_vars.contains(&(frame.function.id, *var))
+                    {
+                        continue;
+                    }
+                    if let Some(name) = info.variables.get(var) {
+                        let e = live.entry(name.as_str()).or_insert((*var, value));
+                        if *var > e.0 {
+                            *e = (*var, value);
+                        }
+                    }
+                }
+                frame.locals.extend(live);
+            }
             match map.user_location(idx, user_file) {
                 None => {
                     stats.unmapped_user_statements += 1;
@@ -329,7 +465,15 @@ pub fn write_ctfs(
                     stats.unmapped_libfuncs.insert(name);
                 }
                 Some(loc) => {
-                    let pos = (loc.span.start.line + 1, loc.span.start.col + 1);
+                    // The compiler counts columns in characters; the writer's
+                    // line table is in bytes.
+                    let line_text = source_lines.get(loc.span.start.line).copied().unwrap_or("");
+                    let byte_col: usize = line_text
+                        .chars()
+                        .take(loc.span.start.col)
+                        .map(char::len_utf8)
+                        .sum();
+                    let pos = (loc.span.start.line + 1, byte_col + 1);
                     if frame.last_position != Some(pos) {
                         frame.last_position = Some(pos);
                         w.register_step_with_column(
@@ -344,27 +488,13 @@ pub fn write_ctfs(
                             column: pos.1,
                             depth,
                         });
-                        // The live variables that hold a named Cairo
-                        // variable; when several Sierra copies of one
-                        // variable are live, the newest (highest id) wins.
-                        if let Some(info) = map.function(frame.function.id) {
-                            let mut named: BTreeMap<&str, (u64, &Value)> = BTreeMap::new();
-                            for (var, value) in &state.items {
-                                if let Some(name) = info.variables.get(var) {
-                                    let e = named.entry(name.as_str()).or_insert((*var, value));
-                                    if *var > e.0 {
-                                        *e = (*var, value);
-                                    }
-                                }
+                        for (name, (_, value)) in &frame.locals {
+                            if matches!(value, Value::Unit | Value::Uninitialized { .. }) {
+                                continue;
                             }
-                            for (name, (_, value)) in named {
-                                if matches!(value, Value::Unit | Value::Uninitialized { .. }) {
-                                    continue;
-                                }
-                                let record = to_value_record(w, &mut types, value);
-                                w.register_variable_with_full_value(name, record);
-                                stats.variables += 1;
-                            }
+                            let record = to_value_record(w, &mut types, value);
+                            w.register_variable_with_full_value(name, record);
+                            stats.variables += 1;
                         }
                     }
                 }
@@ -403,7 +533,7 @@ pub fn write_ctfs(
                             continue;
                         }
                         if let Some(v) = state.items.get(&var.id) {
-                            values.push(to_value_record(w, &mut types, v));
+                            values.push(to_value_record(w, &mut types, unwrap_ok(v, &panic_types)));
                         }
                     }
                     let ret = match values.len() {
@@ -417,9 +547,24 @@ pub fn write_ctfs(
                     w.register_return(ret);
                     stats.returns += 1;
                 }
-                // Back in the caller: the call line is stepped again.
-                if let Some(caller) = frames.last_mut() {
-                    caller.last_position = None;
+                // Back from a user function, the call line is stepped
+                // again; a corelib call was never left, as far as steps go.
+                if frame.user {
+                    if let Some(caller) = frames.last_mut() {
+                        caller.last_position = None;
+                        // A loop is a function of the variables it captures,
+                        // under their own names, and returns their final
+                        // values; the debug info names none of the values it
+                        // returns in the caller. So the loop frame's values
+                        // are the caller's from here on.
+                        if is_loop_function(&frame.function) {
+                            for (name, value) in caller.locals.iter_mut() {
+                                if let Some(v) = frame.locals.get(name) {
+                                    *value = *v;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

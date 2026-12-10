@@ -11,7 +11,7 @@ use codetracer_cairo_native::compile::compile_cairo_file;
 use codetracer_cairo_native::ctfs::write_ctfs;
 use codetracer_cairo_native::RECORDER_ID;
 use common::*;
-use sierra_emu::{ProgramTrace, StateDump, VirtualMachine};
+use sierra_emu::{ProgramTrace, StateDump};
 
 #[test]
 fn test_sierra_emu_tracing() {
@@ -20,8 +20,10 @@ fn test_sierra_emu_tracing() {
     let entry = find_function(&compiled.program, "main").unwrap().clone();
     let program = Arc::new(compiled.program.clone());
 
-    // 1. The per-statement hook sees exactly what sierra-emu's own
-    //    `run_with_trace` records, statement for statement.
+    // 1. The per-statement hook sees every statement Cairo Native ran, with
+    //    the same state: two independent executions, one interpreted and one
+    //    compiled, agree statement for statement.
+    let native = run_native(&compiled.program, &entry.id, false).expect("run native");
     let mut hooked = ProgramTrace::new();
     let mut calls = 0u64;
     let n = run_sierra_emu_with_hook(&program, &entry, |idx, state| {
@@ -30,16 +32,9 @@ fn test_sierra_emu_tracing() {
     });
     assert_eq!(n, calls);
     assert!(n > 0);
-    let mut vm = VirtualMachine::new(program.clone());
-    vm.call_program(
-        &entry,
-        codetracer_cairo_native::backend::INITIAL_GAS,
-        std::iter::empty(),
-    );
-    let reference = vm.run_with_trace(&mut sierra_emu::starknet::StubSyscallHandler::default());
     assert_eq!(
-        hooked, reference,
-        "the hook must observe every statement and its state"
+        hooked, native.trace,
+        "the hook must observe every statement Cairo Native ran, and its state"
     );
 
     // 2. The hooked trace converts to a source-level recording.
@@ -81,18 +76,21 @@ fn test_sierra_emu_tracing() {
     let body_double = lines.iter().filter(|l| **l == 15).count();
     assert_eq!((body_three, body_double), (3, 2), "steps: {lines:?}");
 
+    assert_no_repeated_positions(&doc);
+    // Every variable here is a felt252 or a u32: never a wrapper enum, a
+    // builtin or a struct.
+    let kinds = step_var_kinds(&doc);
+    assert!(!kinds.is_empty());
+    assert!(
+        kinds.iter().all(|(_, k)| k == "Int"),
+        "non-Int variable values: {kinds:?}"
+    );
     let values = final_values(&doc);
     assert_eq!(values.get("a"), Some(&3));
     assert_eq!(values.get("b"), Some(&20));
     assert_eq!(values.get("total"), Some(&23));
 
-    // 3. Cairo Native, run on the same program, yields the same trace and
-    //    the same recording: the two backends are interchangeable.
-    let native = run_native(&compiled.program, &entry.id, false).expect("run native");
-    assert_eq!(
-        native.trace, reference,
-        "Cairo Native and sierra-emu traces differ"
-    );
+    // 3. The native trace converts to the same recording.
     let nat = write_ctfs(
         &compiled,
         &entry,
@@ -103,4 +101,9 @@ fn test_sierra_emu_tracing() {
     .expect("convert the native trace");
     assert_eq!(nat.steps, emu.steps);
     assert_eq!(nat.stats, emu.stats);
+    assert_eq!(
+        events(&ct_print_full(&nat.ct_file)),
+        events(&doc),
+        "the recordings' events differ between backends"
+    );
 }
