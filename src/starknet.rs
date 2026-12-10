@@ -198,7 +198,7 @@ pub fn eth_address_20_bytes(text: &str) -> Result<String> {
             Ok(format!("0x{}", hex(&bytes[12..])))
         }
         _ => Err(eyre!(
-            "l1_message to_address {text:?} is not a 20-byte Ethereum address"
+            "l1_message to_address: {text:?} is not a 20-byte Ethereum address"
         )),
     }
 }
@@ -327,7 +327,7 @@ pub fn validate_snforge_entries(entries: &[TraceEntry]) -> Result<()> {
                 eth_address_20_bytes(to_address)?;
                 if !u256_bytes(from_address).is_some_and(|b| b < CONTRACT_ADDRESS_BOUND) {
                     return Err(eyre!(
-                        "l1_message from_address: {from_address:?} is not a contract address"
+                        "l1_message from_address: {from_address:?} is not a contract address (a felt below 2**251 - 256)"
                     ));
                 }
                 if let Some((i, item)) = payload
@@ -341,7 +341,7 @@ pub fn validate_snforge_entries(entries: &[TraceEntry]) -> Result<()> {
             TraceEntry::Syscall { name, args, .. } => {
                 if let Some(arg) = args.iter().find(|a| felt_bytes(&a.value).is_none()) {
                     return Err(eyre!(
-                        "syscall {name}: arg {}: {:?} is not a felt252",
+                        "syscall {name}: args.{}: {:?} is not a felt252",
                         arg.name,
                         arg.value
                     ));
@@ -366,16 +366,20 @@ pub fn validate_snforge_entries(entries: &[TraceEntry]) -> Result<()> {
                     TraceEntry::StorageRead { .. } => "storage_read",
                     _ => "storage_write",
                 };
-                if let Some(bad) = map_keys.iter().find(|k| felt_bytes(k).is_none()) {
+                if let Some((i, bad)) = map_keys
+                    .iter()
+                    .enumerate()
+                    .find(|(_, k)| felt_bytes(k).is_none())
+                {
                     return Err(eyre!(
-                        "{op} {contract}:{key}: map key {bad:?} is not a felt252"
+                        "{op} {contract}:{key}: map_keys[{i}]: {bad:?} is not a felt252"
                     ));
                 }
                 if !address.is_empty()
                     && !u256_bytes(address).is_some_and(|b| b < STORAGE_ADDRESS_BOUND)
                 {
                     return Err(eyre!(
-                        "{op} {contract}:{key}: {address:?} is not a storage address"
+                        "{op} {contract}:{key}: address: {address:?} is not a storage address (a felt below 2**251)"
                     ));
                 }
             }
@@ -440,7 +444,7 @@ fn parse_syscall_scalar(kind: &str, value: &str) -> std::result::Result<SyscallV
             Some(bytes) if bytes < CONTRACT_ADDRESS_BOUND => {
                 Ok(SyscallValue::Address(format!("0x{}", hex(&bytes))))
             }
-            _ => Err(not("an address")),
+            _ => Err(not(&kind_noun(kind))),
         },
         "u64" => parse_unsigned(value)
             .and_then(|v| u64::try_from(v).ok())
@@ -462,6 +466,15 @@ fn parse_syscall_scalar(kind: &str, value: &str) -> std::result::Result<SyscallV
     }
 }
 
+/// The type a syscall `return_kind` names, with its article, as the
+/// refusal messages spell it: "an address", "a u64", ...
+fn kind_noun(kind: &str) -> String {
+    match kind {
+        "address" => "an address".to_string(),
+        _ => format!("a {kind}"),
+    }
+}
+
 /// Parse the return value of a [`TraceEntry::Syscall`]; any other entry
 /// is an error (callers pass syscalls only).
 fn parse_syscall_return(entry: &TraceEntry) -> Result<SyscallValue> {
@@ -478,21 +491,24 @@ fn parse_syscall_return(entry: &TraceEntry) -> Result<SyscallValue> {
     };
     if return_kind != "struct" {
         if return_value.is_empty() {
-            return Err(eyre!("syscall {name}: no return_value"));
+            return Err(eyre!(
+                "syscall {name}: return_value is missing; expected {}",
+                kind_noun(return_kind)
+            ));
         }
         return parse_syscall_scalar(return_kind, return_value)
-            .map_err(|reason| eyre!("syscall {name}: {reason}"));
+            .map_err(|reason| eyre!("syscall {name}: return_value: {reason}"));
     }
     if return_type.is_empty() || return_fields.is_empty() {
         return Err(eyre!(
-            "syscall {name}: a struct return needs a return_type and return_fields"
+            "syscall {name}: return_type and return_fields are missing; a struct return needs both"
         ));
     }
     let fields = return_fields
         .iter()
         .map(|f| {
             parse_syscall_scalar(&f.kind, &f.value)
-                .map_err(|reason| eyre!("syscall {name}: field {}: {reason}", f.name))
+                .map_err(|reason| eyre!("syscall {name}: return_fields.{}: {reason}", f.name))
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(SyscallValue::Struct {
@@ -2445,7 +2461,7 @@ mod tests {
             let err = eth_address_20_bytes(bad).expect_err(bad);
             assert_eq!(
                 err.to_string(),
-                format!("l1_message to_address {bad:?} is not a 20-byte Ethereum address")
+                format!("l1_message to_address: {bad:?} is not a 20-byte Ethereum address")
             );
         }
     }

@@ -161,7 +161,7 @@ fn test_trace_starknet_refused_trace_creates_no_out_dir() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains(
-            r#"l1_message to_address "0xnot-an-address" is not a 20-byte Ethereum address"#
+            r#"l1_message to_address: "0xnot-an-address" is not a 20-byte Ethereum address"#
         ),
         "stderr: {stderr}"
     );

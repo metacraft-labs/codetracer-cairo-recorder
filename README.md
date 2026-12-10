@@ -52,6 +52,25 @@ codetracer-cairo-recorder trace-starknet <snforge-trace.json> --out-dir <dir>
 Parses the JSON trace output produced by `snforge --save-trace-data` and
 converts it to CodeTracer CTFS.
 
+The converter refuses a trace rather than record a value it would have
+to guess at. If any entry has a value that is not of its field's type,
+the command exits non-zero, writes nothing and creates no output
+directory. Such values include:
+
+- a payload item, syscall argument or map key that is not a felt252;
+- an L1 destination wider than 20 bytes;
+- a sender that is not a contract address;
+- a storage address at or above 2**251;
+- a syscall return that does not parse as its `return_kind`.
+
+The error names the entry, the field and the expected type, for example:
+
+```text
+l1_message payload[1]: "-2" is not a felt252
+syscall get_block_timestamp: return_value: "soon" is not a u64
+storage_read 0xcafe:value: address: "0xslot" is not a storage address (a felt below 2**251)
+```
+
 #### Replay a StarkNet transaction (stub)
 
 ```bash

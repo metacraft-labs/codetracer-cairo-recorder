@@ -6718,7 +6718,7 @@ fn test_l1_messaging_test_rejects_destination_wider_than_20_bytes() {
         let msg = format!("{err:#}");
         assert_eq!(
             msg,
-            format!("l1_message to_address {bad:?} is not a 20-byte Ethereum address"),
+            format!("l1_message to_address: {bad:?} is not a 20-byte Ethereum address"),
             "error for {bad}"
         );
         assert!(
@@ -7139,47 +7139,47 @@ fn test_syscalls_test_rejects_unparseable_return_values() {
         (
             serde_json::json!({"type": "syscall", "name": "get_block_timestamp",
                 "return_kind": "u64", "return_value": "soon"}),
-            "syscall get_block_timestamp: \"soon\" is not a u64",
+            "syscall get_block_timestamp: return_value: \"soon\" is not a u64",
         ),
         (
             serde_json::json!({"type": "syscall", "name": "get_block_info",
                 "return_kind": "struct", "return_type": "BlockInfo",
                 "return_fields": [{"name": "block_number", "kind": "u64", "value": "-1"}]}),
-            "syscall get_block_info: field block_number: \"-1\" is not a u64",
+            "syscall get_block_info: return_fields.block_number: \"-1\" is not a u64",
         ),
         (
             serde_json::json!({"type": "syscall", "name": "get_tx_info",
                 "return_kind": "struct", "return_type": "TxInfo",
                 "return_fields": [{"name": "max_fee", "kind": "u128",
                     "value": "0x1000000000000000000000000000000000"}]}),
-            "syscall get_tx_info: field max_fee: \"0x1000000000000000000000000000000000\" is not a u128",
+            "syscall get_tx_info: return_fields.max_fee: \"0x1000000000000000000000000000000000\" is not a u128",
         ),
         (
             serde_json::json!({"type": "syscall", "name": "get_block_info",
                 "return_kind": "struct", "return_value": ""}),
-            "syscall get_block_info: a struct return needs a return_type and return_fields",
+            "syscall get_block_info: return_type and return_fields are missing; a struct return needs both",
         ),
         (
             serde_json::json!({"type": "syscall", "name": "check_ecdsa_signature",
                 "return_kind": "bool", "return_value": "yes"}),
-            "syscall check_ecdsa_signature: \"yes\" is not a bool",
+            "syscall check_ecdsa_signature: return_value: \"yes\" is not a bool",
         ),
         (
             serde_json::json!({"type": "syscall", "name": "get_caller_address",
                 "return_kind": "address"}),
-            "syscall get_caller_address: no return_value",
+            "syscall get_caller_address: return_value is missing; expected an address",
         ),
         (
             serde_json::json!({"type": "syscall", "name": "get_chain_id",
                 "return_kind": "felt252", "return_value": "SN_MAIN"}),
-            "syscall get_chain_id: \"SN_MAIN\" is not a felt252",
+            "syscall get_chain_id: return_value: \"SN_MAIN\" is not a felt252",
         ),
         (
             serde_json::json!({"type": "syscall", "name": "check_ecdsa_signature",
                 "return_kind": "bool", "return_value": "true",
                 "args": [{"name": "message_hash", "value": "0x1"},
                          {"name": "public_key", "value": "0xpk"}]}),
-            "syscall check_ecdsa_signature: arg public_key: \"0xpk\" is not a felt252",
+            "syscall check_ecdsa_signature: args.public_key: \"0xpk\" is not a felt252",
         ),
         (
             serde_json::json!({"type": "l1_message", "from_address": "0xfeed",
@@ -7189,29 +7189,29 @@ fn test_syscalls_test_rejects_unparseable_return_values() {
         (
             serde_json::json!({"type": "l1_message", "from_address": "feed",
                 "to_address": "0x1234", "payload": []}),
-            "l1_message from_address: \"feed\" is not a contract address",
+            "l1_message from_address: \"feed\" is not a contract address (a felt below 2**251 - 256)",
         ),
         (
             serde_json::json!({"type": "l1_message",
                 "from_address": "0x7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff00",
                 "to_address": "0x1234", "payload": []}),
-            "l1_message from_address: \"0x7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff00\" is not a contract address",
+            "l1_message from_address: \"0x7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff00\" is not a contract address (a felt below 2**251 - 256)",
         ),
         (
             serde_json::json!({"type": "storage_read", "contract": "0xcafe",
                 "key": "value", "value": "0", "address": "0xslot"}),
-            "storage_read 0xcafe:value: \"0xslot\" is not a storage address",
+            "storage_read 0xcafe:value: address: \"0xslot\" is not a storage address (a felt below 2**251)",
         ),
         (
             serde_json::json!({"type": "storage_write", "contract": "0xcafe",
                 "key": "value", "old_value": "0", "new_value": "7",
                 "address": "0x800000000000000000000000000000000000000000000000000000000000000"}),
-            "storage_write 0xcafe:value: \"0x800000000000000000000000000000000000000000000000000000000000000\" is not a storage address",
+            "storage_write 0xcafe:value: address: \"0x800000000000000000000000000000000000000000000000000000000000000\" is not a storage address (a felt below 2**251)",
         ),
         (
             serde_json::json!({"type": "storage_read", "contract": "0xcafe",
                 "key": "balances", "map_keys": ["alice"], "value": "0"}),
-            "storage_read 0xcafe:balances: map key \"alice\" is not a felt252",
+            "storage_read 0xcafe:balances: map_keys[0]: \"alice\" is not a felt252",
         ),
     ];
     for (i, (entry, expected)) in cases.into_iter().enumerate() {
