@@ -13,12 +13,14 @@
       "type": "storage_read",
       "contract": "0xcafe",
       "key": "value",
+      "address": "0x1afeeaff0ed5cee7d05a21078399c2f56226b0cd5657062500cef4c4e736f85",
       "value": "0"
     },
     {
       "type": "storage_write",
       "contract": "0xcafe",
       "key": "value",
+      "address": "0x1afeeaff0ed5cee7d05a21078399c2f56226b0cd5657062500cef4c4e736f85",
       "old_value": "0",
       "new_value": "7"
     },
@@ -33,6 +35,7 @@
       "type": "storage_read",
       "contract": "0xcafe",
       "key": "value",
+      "address": "0x1afeeaff0ed5cee7d05a21078399c2f56226b0cd5657062500cef4c4e736f85",
       "value": "7"
     }
   ]

@@ -7268,3 +7268,108 @@ fn test_loop_while_for_test_per_iteration_steps() {
         ]
     );
 }
+
+/// Each storage access in `storage_test_trace.json` surfaces as a
+/// Call/Return pair (`<contract>::storage_read` / `storage_write`) whose
+/// args capture the variable (`key`), its storage slot (`address`, the
+/// felt the contract reads or writes; for the plain `value` variable it
+/// is `sn_keccak("value")`) and the value(s), and as one io_event tagged
+/// `StorageRead` / `StorageWrite` in its metadata.
+#[test]
+fn test_storage_test_storage_syscalls_recorded() {
+    let ct_print = require_ct_print("test_storage_test_storage_syscalls_recorded");
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp_dir.path().join("traces");
+    let trace_path = starknet_test_dir().join("storage_test_trace.json");
+    let entries = codetracer_cairo_recorder::starknet::parse_snforge_trace(&trace_path)
+        .expect("parse storage snforge trace");
+    codetracer_cairo_recorder::starknet::write_starknet_trace(&trace_path, &entries, &out_dir)
+        .expect("write_starknet_trace should succeed");
+    let ct_files = ct_files_in(&out_dir);
+    assert_eq!(
+        ct_files.len(),
+        1,
+        "expected one .ct container in {out_dir:?}"
+    );
+    let output = Command::new(&ct_print)
+        .args(["--full", "--strip-paths"])
+        .arg(&ct_files[0])
+        .output()
+        .expect("failed to run ct-print --full");
+    assert!(
+        output.status.success(),
+        "ct-print --full should succeed; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("ct-print --full JSON");
+    let events = doc["events"].as_array().expect("events array");
+
+    let storage_calls: Vec<(String, Vec<(String, String)>)> = events
+        .iter()
+        .filter(|e| {
+            e["kind"] == "call_entry"
+                && e["function"].as_str().is_some_and(|f| {
+                    f.ends_with("::storage_read") || f.ends_with("::storage_write")
+                })
+        })
+        .map(|e| {
+            let args = e["args"]
+                .as_array()
+                .expect("args")
+                .iter()
+                .map(|a| {
+                    (
+                        a["varname"].as_str().expect("varname").to_string(),
+                        a["value"]["text"].as_str().expect("felt text").to_string(),
+                    )
+                })
+                .collect();
+            (e["function"].as_str().expect("function").to_string(), args)
+        })
+        .collect();
+    let slot = "0x1afeeaff0ed5cee7d05a21078399c2f56226b0cd5657062500cef4c4e736f85";
+    let a = |n: &str, v: &str| (n.to_string(), v.to_string());
+    assert_eq!(
+        storage_calls,
+        vec![
+            (
+                "0xcafe::storage_read".to_string(),
+                vec![a("key", "value"), a("address", slot), a("value", "0")]
+            ),
+            (
+                "0xcafe::storage_write".to_string(),
+                vec![
+                    a("key", "value"),
+                    a("address", slot),
+                    a("old_value", "0"),
+                    a("new_value", "7")
+                ]
+            ),
+            (
+                "0xcafe::storage_read".to_string(),
+                vec![a("key", "value"), a("address", slot), a("value", "7")]
+            ),
+        ]
+    );
+
+    let io: Vec<(&str, &str, &str)> = events
+        .iter()
+        .filter(|e| e["kind"] == "io")
+        .map(|e| {
+            (
+                e["io_kind"].as_str().expect("io_kind"),
+                e["metadata"].as_str().expect("metadata"),
+                e["text"].as_str().expect("text"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        io,
+        vec![
+            ("Read", "StorageRead", "0xcafe:value=0"),
+            ("Write", "StorageWrite", "0xcafe:value=0->7"),
+            ("Read", "StorageRead", "0xcafe:value=7"),
+        ]
+    );
+}

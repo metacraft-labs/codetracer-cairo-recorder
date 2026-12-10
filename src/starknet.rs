@@ -74,19 +74,25 @@ pub enum TraceEntry {
         dispatcher_trait: String,
     },
 
-    /// A storage read operation.
+    /// A storage read operation.  `key` names the variable; `address`
+    /// (optional) is the storage slot read, as a felt string.
     #[serde(rename = "storage_read")]
     StorageRead {
         contract: String,
         key: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        address: String,
         value: String,
     },
 
-    /// A storage write operation.
+    /// A storage write operation.  `key` names the variable; `address`
+    /// (optional) is the storage slot written, as a felt string.
     #[serde(rename = "storage_write")]
     StorageWrite {
         contract: String,
         key: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        address: String,
         old_value: String,
         new_value: String,
     },
@@ -477,6 +483,7 @@ pub fn convert_snforge_trace(entries: &[TraceEntry]) -> Vec<TraceEvent> {
                 contract,
                 key,
                 value,
+                ..
             } => {
                 events.push(TraceEvent::Step { line });
                 events.push(TraceEvent::Call {
@@ -497,6 +504,7 @@ pub fn convert_snforge_trace(entries: &[TraceEntry]) -> Vec<TraceEvent> {
                 key,
                 old_value,
                 new_value,
+                ..
             } => {
                 events.push(TraceEvent::Step { line });
                 events.push(TraceEvent::Call {
@@ -793,6 +801,7 @@ pub fn write_starknet_trace(
             TraceEntry::StorageRead {
                 contract,
                 key,
+                address,
                 value,
             } => {
                 // FU-Column-Aware-Nav-Cairo: synthetic per-entry line
@@ -811,6 +820,10 @@ pub fn write_starknet_trace(
                 let fn_id =
                     TraceWriter::ensure_function_id(&mut *writer, &name, trace_path, Line(1));
                 let _ = TraceWriter::arg(&mut *writer, "key", str_value(key, str_type_id));
+                if !address.is_empty() {
+                    let _ =
+                        TraceWriter::arg(&mut *writer, "address", str_value(address, str_type_id));
+                }
                 let _ = TraceWriter::arg(&mut *writer, "value", str_value(value, str_type_id));
                 TraceWriter::register_call(&mut *writer, fn_id, vec![]);
                 TraceWriter::register_return(&mut *writer, NONE_VALUE);
@@ -835,6 +848,7 @@ pub fn write_starknet_trace(
             TraceEntry::StorageWrite {
                 contract,
                 key,
+                address,
                 old_value,
                 new_value,
             } => {
@@ -854,6 +868,10 @@ pub fn write_starknet_trace(
                 let fn_id =
                     TraceWriter::ensure_function_id(&mut *writer, &name, trace_path, Line(1));
                 let _ = TraceWriter::arg(&mut *writer, "key", str_value(key, str_type_id));
+                if !address.is_empty() {
+                    let _ =
+                        TraceWriter::arg(&mut *writer, "address", str_value(address, str_type_id));
+                }
                 let _ =
                     TraceWriter::arg(&mut *writer, "old_value", str_value(old_value, str_type_id));
                 let _ =
@@ -1820,11 +1838,13 @@ mod tests {
             TraceEntry::StorageRead {
                 contract: "0x2".to_string(),
                 key: "balance".to_string(),
+                address: String::new(),
                 value: "0".to_string(),
             },
             TraceEntry::StorageWrite {
                 contract: "0x2".to_string(),
                 key: "balance".to_string(),
+                address: String::new(),
                 old_value: "0".to_string(),
                 new_value: "42".to_string(),
             },
@@ -1898,6 +1918,7 @@ mod tests {
         let entries = vec![TraceEntry::StorageRead {
             contract: "0x2".to_string(),
             key: "balance".to_string(),
+            address: String::new(),
             value: "500".to_string(),
         }];
 
@@ -1918,6 +1939,7 @@ mod tests {
         let entries = vec![TraceEntry::StorageWrite {
             contract: "0x2".to_string(),
             key: "balance".to_string(),
+            address: String::new(),
             old_value: "500".to_string(),
             new_value: "600".to_string(),
         }];
