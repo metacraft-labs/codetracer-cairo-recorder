@@ -388,3 +388,181 @@ fn test_replay_writes_minimal_invocation_bundle() {
     assert_eq!(container.len().min(prefix_len), prefix_len);
     assert_eq!(&container[..prefix_len], &CTFS_MAGIC);
 }
+
+/// Path to the `ct-print` binary from the `codetracer-trace-format-nim`
+/// sibling checkout (see the Justfile's `build-ct-print`).
+fn ct_print_path() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("codetracer-trace-format-nim")
+        .join(format!("ct-print{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// The replay bundle's content, read back with `ct-print --full`:
+/// every invocation of the on-chain call tree becomes its own call
+/// frame, nested under its caller, with one step per invocation on a
+/// synthetic line counter that advances in visit order.  The caller,
+/// contract, selector and calldata are the frame's args, the result
+/// felts its return value; events surface inside the frame that emitted
+/// them and storage diffs after the walk.
+#[test]
+fn test_replay_trace_content_via_ct_print() {
+    use codetracer_cairo_recorder::starknet::{write_replay_trace, TransactionTrace};
+
+    let ct_print = ct_print_path();
+    assert!(
+        ct_print.is_file(),
+        "ct-print binary required at {} — build it via `just build-ct-print`",
+        ct_print.display()
+    );
+
+    // 0xa::0x1 calls 0xb::0x2 (which calls 0xd::0x4), then 0xc::0x3.
+    let json = serde_json::json!({
+        "type": "INVOKE",
+        "execute_invocation": {
+            "contract_address": "0xa",
+            "entry_point_selector": "0x1",
+            "calldata": ["0x5", "0x6"],
+            "caller_address": "0x0",
+            "result": ["0x7", "0x8"],
+            "calls": [
+                {
+                    "contract_address": "0xb",
+                    "entry_point_selector": "0x2",
+                    "calls": [{ "contract_address": "0xd", "entry_point_selector": "0x4" }]
+                },
+                {
+                    "contract_address": "0xc",
+                    "entry_point_selector": "0x3",
+                    "events": [{ "keys": ["0xe"], "data": ["0xd1", "0xd2"] }]
+                }
+            ]
+        },
+        "state_diff": {
+            "storage_diffs": [
+                { "address": "0xa", "storage_entries": [{ "key": "0xk1", "value": "0xv1" }] }
+            ]
+        }
+    });
+    let trace = TransactionTrace::from_json(&json.to_string()).expect("parse tx trace");
+
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    write_replay_trace("0xfeed", &trace, tmp_dir.path()).expect("write_replay_trace");
+    let ct_files = ct_files_in(tmp_dir.path());
+    assert_eq!(ct_files.len(), 1);
+
+    let output = std::process::Command::new(&ct_print)
+        .args(["--full", "--strip-paths"])
+        .arg(&ct_files[0])
+        .output()
+        .expect("run ct-print --full");
+    assert!(
+        output.status.success(),
+        "ct-print --full failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).expect("ct-print JSON");
+    let events = doc["events"].as_array().expect("events array");
+    let of_kind = |kind: &str| -> Vec<&serde_json::Value> {
+        events.iter().filter(|e| e["kind"] == kind).collect()
+    };
+
+    // One frame per invocation, depth-first, nested under its caller.
+    let frames: Vec<(String, u64)> = of_kind("call_entry")
+        .iter()
+        .map(|e| {
+            (
+                e["function"].as_str().expect("function").to_string(),
+                e["depth"].as_u64().expect("depth"),
+            )
+        })
+        .collect();
+    let expected: Vec<(String, u64)> = [
+        ("<toplevel>", 0),
+        ("0xa::0x1", 1),
+        ("0xb::0x2", 2),
+        ("0xd::0x4", 3),
+        ("0xc::0x3", 2),
+    ]
+    .iter()
+    .map(|(f, d)| (f.to_string(), *d))
+    .collect();
+    assert_eq!(frames, expected);
+
+    // `start` steps on line 1; then one step per invocation on lines 1..=4.
+    let lines: Vec<u64> = of_kind("step")
+        .iter()
+        .map(|e| e["line"].as_u64().expect("line"))
+        .collect();
+    assert_eq!(lines, vec![1, 1, 2, 3, 4]);
+
+    // The outer frame's args and return value.
+    let outer = of_kind("call_entry")
+        .into_iter()
+        .find(|e| e["function"] == "0xa::0x1")
+        .expect("outer frame");
+    let args: Vec<(String, String)> = outer["args"]
+        .as_array()
+        .expect("args")
+        .iter()
+        .map(|a| {
+            (
+                a["varname"].as_str().expect("varname").to_string(),
+                a["value"]["text"].as_str().expect("text").to_string(),
+            )
+        })
+        .collect();
+    let expected_args: Vec<(String, String)> = [
+        ("caller", "0x0"),
+        ("contract", "0xa"),
+        ("selector", "0x1"),
+        ("calldata0", "0x5"),
+        ("calldata1", "0x6"),
+    ]
+    .iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    assert_eq!(args, expected_args);
+
+    let returns: Vec<(String, String)> = of_kind("call_exit")
+        .iter()
+        .map(|e| {
+            (
+                e["function"].as_str().expect("function").to_string(),
+                e["return_value"]["text"]
+                    .as_str()
+                    .unwrap_or("<void>")
+                    .to_string(),
+            )
+        })
+        .collect();
+    assert!(
+        returns.contains(&("0xa::0x1".to_string(), "0x7,0x8".to_string())),
+        "returns: {returns:?}"
+    );
+    assert!(
+        returns.contains(&("0xb::0x2".to_string(), "<void>".to_string())),
+        "returns: {returns:?}"
+    );
+
+    // The event surfaces in its emitter's frame; the storage diff last.
+    let io: Vec<(String, String)> = of_kind("io")
+        .iter()
+        .map(|e| {
+            (
+                e["io_kind"].as_str().expect("io_kind").to_string(),
+                e["text"].as_str().expect("text").to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        io,
+        vec![
+            (
+                "EvmEvent".to_string(),
+                "StarknetEvent:0xc keys=[0xe] data=[0xd1, 0xd2]".to_string()
+            ),
+            ("Write".to_string(), "0xa:0xk1=0xv1".to_string()),
+        ]
+    );
+}
