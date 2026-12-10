@@ -417,8 +417,8 @@ fn test_find_entry_point_not_found() {
 /// `reexecute_entry_point` propagates the `find_entry_point` error
 /// when the selector is absent — the runner is never invoked.
 ///
-/// The runner-side success path is pinned against a compiled contract
-/// by `test_reexecute_entry_point_passes_calldata_as_one_span`.  This
+/// Re-executing a compiled contract is pinned by
+/// `test_reexecute_entry_point_passes_calldata_as_one_span`.  This
 /// negative path is still strict: the error must originate from the
 /// entry-point lookup and must not surface as a runner panic.
 #[test]
@@ -497,33 +497,41 @@ fn cairo_panic(message: &str) -> RunResultValue {
 /// calldata felts must reach the runner as that span: then
 /// `simple_contract.cairo` re-executes on any calldata, empty included,
 /// and the entry point itself judges the calldata, accepting the felts
-/// its parameters take and panicking on too few or too many.
+/// its parameters take and panicking on too few or too many.  The class
+/// is re-executed as compiled and as `starknet_getClassAt` serves it,
+/// without its Sierra debug info.
 #[test]
 fn test_reexecute_entry_point_passes_calldata_as_one_span() {
-    let class = compile_simple_contract();
+    let compiled = compile_simple_contract();
+    let on_chain = SierraContractClass {
+        sierra_program_debug_info: None,
+        ..compiled.clone()
+    };
     let too_short = cairo_panic("Failed to deserialize param #1");
     let too_long = cairo_panic("Input too long for arguments");
 
-    for (entry_point, calldata, rejection) in [
-        ("get_balance", vec![], None),
-        ("increase_balance", vec!["5"], None),
-        ("increase_balance", vec!["0x2a"], None),
-        ("increase_balance", vec![], Some(&too_short)),
-        ("get_balance", vec!["5"], Some(&too_long)),
-    ] {
-        let calldata: Vec<String> = calldata.into_iter().map(String::from).collect();
-        let result = reexecute_entry_point(&class, &selector_of(entry_point), &calldata)
-            .unwrap_or_else(|err| panic!("{entry_point}{calldata:?} must re-execute: {err:#}"));
-        match rejection {
-            Some(expected) => assert_eq!(&result.value, expected, "{entry_point}{calldata:?}"),
-            // Past the calldata check, the outcome depends on the state
-            // and gas the runner gives the entry point; only the check
-            // is pinned here.
-            None => assert!(
-                result.value != too_short && result.value != too_long,
-                "{entry_point}{calldata:?} must accept its calldata, got {:?}",
-                result.value
-            ),
+    for class in [&compiled, &on_chain] {
+        for (entry_point, calldata, rejection) in [
+            ("get_balance", vec![], None),
+            ("increase_balance", vec!["5"], None),
+            ("increase_balance", vec!["0x2a"], None),
+            ("increase_balance", vec![], Some(&too_short)),
+            ("get_balance", vec!["5"], Some(&too_long)),
+        ] {
+            let calldata: Vec<String> = calldata.into_iter().map(String::from).collect();
+            let result = reexecute_entry_point(class, &selector_of(entry_point), &calldata)
+                .unwrap_or_else(|err| panic!("{entry_point}{calldata:?} must re-execute: {err:#}"));
+            match rejection {
+                Some(expected) => assert_eq!(&result.value, expected, "{entry_point}{calldata:?}"),
+                // Past the calldata check the entry point runs with no
+                // gas, so its first syscall fails with `Syscall out of
+                // gas`; only the calldata check is pinned here.
+                None => assert!(
+                    result.value != too_short && result.value != too_long,
+                    "{entry_point}{calldata:?} must accept its calldata, got {:?}",
+                    result.value
+                ),
+            }
         }
     }
 }

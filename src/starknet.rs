@@ -1407,8 +1407,9 @@ pub fn find_entry_point<'a>(
 ///   1. Extract the Sierra program from the fetched contract class via
 ///      [`SierraContractClass::extract_sierra_program`] (with debug
 ///      info so function names round-trip back to source), and name
-///      the `PanicResult` user type the runner reads the entry point's
-///      result through: the class's felt252 encoding drops that name.
+///      the `PanicResult` enum the entry point returns: the runner
+///      reads the result through that name, which the class's felt252
+///      encoding drops.
 ///   2. Build a [`SierraCasmRunner`] with default Starknet contracts
 ///      info / no profiler.
 ///   3. Look up the entry point in the program by `function_idx`
@@ -1422,10 +1423,12 @@ pub fn find_entry_point<'a>(
 ///      a fresh [`StarknetState`].
 ///
 /// **Limitations** (tracked in the M5 module-level comment):
-///   - The runner runs against an empty Starknet state; storage reads
-///     issued by the entry point will see default-zero values.  Pre-
-///     loading the trace's `state_diff` into the runner's
-///     `StarknetState` is the next milestone.
+///   - The runner runs against an empty Starknet state and with no
+///     gas, so the entry point's first syscall (a storage read, an
+///     event, an execution-info query) fails with `Syscall out of gas`
+///     and the result is that panic.  Pre-loading the trace's
+///     `state_diff` into the runner's `StarknetState` is the next
+///     milestone.
 ///   - The returned [`ReexecutionResult`] discards the runner's
 ///     `relocated_trace`.  Routing it back through the
 ///     `tracer.rs` step/call pipeline (so the produced CTFS bundle
@@ -1437,7 +1440,8 @@ pub fn reexecute_entry_point(
     calldata: &[String],
 ) -> Result<ReexecutionResult> {
     use cairo_lang_runner::{Arg, SierraCasmRunner, StarknetState};
-    use cairo_lang_sierra::ids::UserTypeId;
+    use cairo_lang_sierra::extensions::enm::EnumType;
+    use cairo_lang_sierra::extensions::NamedType;
     use cairo_lang_sierra::program::GenericArg;
     use cairo_lang_utils::ordered_hash_map::OrderedHashMap;
 
@@ -1447,24 +1451,6 @@ pub fn reexecute_entry_point(
     let mut extracted = class
         .extract_sierra_program(true)
         .map_err(|e| eyre!("failed to extract Sierra program from class: {e:?}"))?;
-
-    // An entry point returns its `Span<felt252>` wrapped in a
-    // `PanicResult`, which the runner recognises by that user type's
-    // name.  A class's felt252 encoding keeps only the hash of the name,
-    // and debug info (absent on chain) does not restore it, so name the
-    // user type whose id is that hash.
-    let panic_result = UserTypeId::from_string(
-        "core::panics::PanicResult::<(core::array::Span::<core::felt252>,)>",
-    );
-    for decl in &mut extracted.program.type_declarations {
-        for arg in &mut decl.long_id.generic_args {
-            if let GenericArg::UserType(user_type) = arg {
-                if user_type.id == panic_result.id {
-                    user_type.debug_name.clone_from(&panic_result.debug_name);
-                }
-            }
-        }
-    }
 
     let function = extracted
         .program
@@ -1478,6 +1464,24 @@ pub fn reexecute_entry_point(
             )
         })?
         .clone();
+
+    // An entry point returns its `Span<felt252>` wrapped in a
+    // `PanicResult` enum, which the runner recognises by the name of the
+    // enum's user type.  A class's felt252 encoding drops user-type
+    // names, and debug info (absent on chain) does not restore them, so
+    // name the enum the entry point returns, whatever its compiler
+    // called it.
+    for decl in &mut extracted.program.type_declarations {
+        if decl.long_id.generic_id == EnumType::ID
+            && function.signature.ret_types.contains(&decl.id)
+        {
+            if let Some(GenericArg::UserType(user_type)) = decl.long_id.generic_args.first_mut() {
+                user_type.debug_name.get_or_insert_with(|| {
+                    "core::panics::PanicResult::<(core::array::Span::<core::felt252>,)>".into()
+                });
+            }
+        }
+    }
 
     let runner = SierraCasmRunner::new(extracted.program, None, OrderedHashMap::default(), None)
         .map_err(|e| eyre!("failed to build SierraCasmRunner: {e}"))?;
