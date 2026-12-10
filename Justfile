@@ -393,8 +393,8 @@ onchain-voyager-class-source IDENTITY OUT +HASHES:
 # builds Cairo Native, which needs an LLVM/MLIR 19 toolchain, and keeps its
 # dependency tree out of the recorder's `cargo test --locked`. It reuses the
 # recorder's ./corelib and the ct-print sibling. Point the three variables at the
-# LLVM 19 install first, e.g. MLIR_SYS_190_PREFIX=LLVM_SYS_191_PREFIX=
-# TABLEGEN_190_PREFIX=/usr/lib/llvm-19.
+# LLVM 19 install first, e.g. MLIR_SYS_190_PREFIX=/usr/lib/llvm-19
+# LLVM_SYS_191_PREFIX=/usr/lib/llvm-19 TABLEGEN_190_PREFIX=/usr/lib/llvm-19.
 # ci-test-audit: manual-only (needs an LLVM/MLIR 19 toolchain, which neither the dev shell nor CI provides yet)
 native-test:
   cd native && cargo test --locked
