@@ -54,15 +54,31 @@ converts it to CodeTracer CTFS.
 
 An `event` entry may carry `abi`, the event's entry from the contract
 class ABI (`{"name", "kind": "struct", "members": [{"name", "type",
-"kind": "key" | "data"}]}`). With it, the event's io_event metadata
-carries the typed payload, for example
-`StarknetEvent:0xbeef Transfer { #[key] from: ContractAddress = 0xaaa, to: ContractAddress = 0xbbb, amount: u128 = 100 }`.
-Only one-felt member types are read. An entry whose ABI does not match
-its keys and data is refused.
+"kind": "key" | "data"}]}`). The first key is the event's selector. With
+an ABI, the event's io_event metadata carries the typed payload. Each
+member's type is shown by the last segment of its path
+(`core::integer::u128` as `u128`), and the event name is shown as the
+ABI gives it, for example:
+
+```text
+StarknetEvent:0xbeef Transfer { #[key] from: ContractAddress = 0xaaa, to: ContractAddress = 0xbbb, amount: u128 = 100 }
+```
+
+Only one-felt member types are read: felt252, addresses, class hashes,
+bool, and integers up to 128 bits. A negative signed integer is shown
+as negative. The converter refuses an entry in any of these cases:
+
+- the ABI does not match its keys and data;
+- the selector is missing;
+- a value is out of its member type's range.
 
 A `contract_call` entry for a library call (`LibraryDispatcher`) has a
 `class_hash` in place of `callee`. It is recorded as a call frame named
-`<trait>::<selector>`, with `call_kind` set to `LibraryCall`.
+`<dispatcher_trait>::<selector>`, with `call_kind` set to `LibraryCall`.
+Without a `dispatcher_trait`, the frame is named
+`<class_hash>::<selector>`, the same shape as a contract call's
+`<callee>::<selector>`, so use the `call_kind` arg to tell the two
+apart.
 
 The converter refuses a trace rather than record a value it would have
 to guess at. If any entry has a value that is not of its field's type,

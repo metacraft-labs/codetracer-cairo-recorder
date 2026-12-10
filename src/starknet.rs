@@ -67,7 +67,8 @@ pub enum TraceEntry {
     /// the two.  The converter records it as the same call frame, named
     /// `<dispatcher_trait>::<selector>` (or `<class_hash>::<selector>`),
     /// with a `class_hash` arg in place of `callee` and a `call_kind`
-    /// arg of `LibraryCall`.
+    /// arg of `LibraryCall`; `visibility` does not apply to it and is not
+    /// used in its name.
     #[serde(rename = "contract_call")]
     ContractCall {
         caller: String,
@@ -553,6 +554,55 @@ const ONE_FELT_TYPES: [&str; 16] = [
     "i128",
 ];
 
+/// Read one felt `value` as the one-felt type `short` (the last segment
+/// of its path) and show it: an unsigned integer, address or felt as the
+/// trace gives it, a bool as `true` / `false`, and a signed integer below
+/// zero (the field element `p - |v|`) as `-|v|`.  `None` when the value is
+/// not a felt or is out of the type's range.
+fn one_felt_value(short: &str, value: &str) -> Option<String> {
+    let bytes = felt_bytes(value)?;
+    let as_given = Some(value.to_string());
+    let below_bits = |b: &[u8; 32], bits: u32| -> bool {
+        // b < 2**bits, for bits <= 255.
+        let full = (256 - bits) as usize / 8;
+        let rem = (256 - bits) % 8;
+        b[..full].iter().all(|&x| x == 0) && (rem == 0 || b[full] >> (8 - rem) == 0)
+    };
+    match short {
+        "felt252" | "ClassHash" => as_given,
+        "ContractAddress" => (bytes < CONTRACT_ADDRESS_BOUND).then_some(value.to_string()),
+        "StorageAddress" => (bytes < STORAGE_ADDRESS_BOUND).then_some(value.to_string()),
+        "EthAddress" => below_bits(&bytes, 160).then_some(value.to_string()),
+        "bool" => match parse_unsigned(value)? {
+            0 => Some("false".to_string()),
+            1 => Some("true".to_string()),
+            _ => None,
+        },
+        "u8" | "u16" | "u32" | "u64" | "u128" => {
+            let bits: u32 = short[1..].parse().ok()?;
+            below_bits(&bytes, bits).then_some(value.to_string())
+        }
+        "i8" | "i16" | "i32" | "i64" | "i128" => {
+            let bits: u32 = short[1..].parse().ok()?;
+            if below_bits(&bytes, bits - 1) {
+                return Some(parse_unsigned(value)?.to_string());
+            }
+            // Negative: p - bytes, at most 2**(bits - 1).
+            let mut neg = [0u8; 32];
+            let mut borrow = 0i16;
+            for k in (0..32).rev() {
+                let d = FELT_PRIME[k] as i16 - bytes[k] as i16 - borrow;
+                borrow = i16::from(d < 0);
+                neg[k] = d.rem_euclid(256) as u8;
+            }
+            let magnitude = u128::from_be_bytes(neg[16..].try_into().ok()?);
+            let fits = neg[..16].iter().all(|&x| x == 0) && magnitude <= 1u128 << (bits - 1);
+            fits.then(|| format!("-{magnitude}"))
+        }
+        _ => None,
+    }
+}
+
 /// Read an event's keys and data with its ABI entry and show the typed
 /// payload: `Transfer { #[key] from: ContractAddress = 0xaaa, to:
 /// ContractAddress = 0xbbb, amount: u128 = 100 }`.  `keys[0]` is the
@@ -582,6 +632,19 @@ pub fn event_payload(keys: &[String], data: &[String], abi: &EventAbi) -> Result
             ));
         }
     }
+    match keys.first() {
+        None => {
+            return Err(eyre!(
+                "event {name}: keys is empty; the event's selector comes first"
+            ))
+        }
+        Some(selector) if felt_bytes(selector).is_none() => {
+            return Err(eyre!(
+                "event {name}: keys[0]: {selector:?} is not a felt252"
+            ));
+        }
+        Some(_) => {}
+    }
     let key_members = abi.members.iter().filter(|m| m.kind == "key").count();
     let data_members = abi.members.len() - key_members;
     let event_keys = keys.len().saturating_sub(1);
@@ -606,13 +669,23 @@ pub fn event_payload(keys: &[String], data: &[String], abi: &EventAbi) -> Result
         } else {
             ("data", data_values.next().expect("counted above"))
         };
-        if felt_bytes(value).is_none() {
+        let Some(shown) = one_felt_value(short, value) else {
+            let ty = if felt_bytes(value).is_none() {
+                "felt252"
+            } else {
+                short
+            };
+            let article = if ty.starts_with(['i', 'E']) {
+                "an"
+            } else {
+                "a"
+            };
             return Err(eyre!(
-                "event {name}: {field}[{i}]: {value:?} is not a felt252"
+                "event {name}: {field}[{i}]: {value:?} is not {article} {ty}"
             ));
-        }
+        };
         let key = if m.kind == "key" { "#[key] " } else { "" };
-        fields.push(format!("{key}{}: {short} = {value}", m.name));
+        fields.push(format!("{key}{}: {short} = {shown}", m.name));
     }
     Ok(format!("{name} {{ {} }}", fields.join(", ")))
 }
@@ -650,9 +723,15 @@ fn parse_syscall_return(entry: &TraceEntry) -> Result<SyscallValue> {
         return parse_syscall_scalar(return_kind, return_value)
             .map_err(|reason| eyre!("syscall {name}: return_value: {reason}"));
     }
-    if return_type.is_empty() || return_fields.is_empty() {
+    let missing = match (return_type.is_empty(), return_fields.is_empty()) {
+        (true, true) => Some("return_type and return_fields are"),
+        (true, false) => Some("return_type is"),
+        (false, true) => Some("return_fields is"),
+        (false, false) => None,
+    };
+    if let Some(missing) = missing {
         return Err(eyre!(
-            "syscall {name}: return_type and return_fields are missing; a struct return needs both"
+            "syscall {name}: {missing} missing; a struct return needs both"
         ));
     }
     let fields = return_fields
@@ -1379,16 +1458,10 @@ pub fn write_starknet_trace(
                 // rather than synthetic stdout text.  This mirrors the
                 // EVM (1.39) routing for LOG-style events.
                 //
-                // M10 round-2: the multi-stream writer collapses the
-                // wider EventLogKind enum down to a 3-way IOEventKind
-                // and drops the `metadata` argument on the floor.  To
-                // make the canonical `StarknetEvent:<contract>` tag
-                // and the (`#[key]`-)indexed-vs-data distinction
-                // recoverable from the io_event payload alone, we
-                // embed the metadata in the content string itself —
-                // every consumer reads `text`, so this keeps the tag
-                // accessible without re-introducing the dropped
-                // metadata argument plumbing.
+                // The io_event's text repeats the `StarknetEvent:<contract>`
+                // tag and keeps the keys and data apart, so a reader of
+                // `text` alone can tell them apart; the metadata carries
+                // the tag and, with the event's ABI, the typed payload.
                 // FU-Column-Aware-Nav-Cairo: synthetic per-entry line
                 // counter — no source column to surface.  `None` keeps
                 // the wire-side column field absent on this step while

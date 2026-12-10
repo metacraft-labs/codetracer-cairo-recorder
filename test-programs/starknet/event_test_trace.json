@@ -12,7 +12,7 @@
     {
       "type": "event",
       "contract": "0xbeef",
-      "keys": ["Transfer", "0xaaa"],
+      "keys": ["0x99cd8bde557814842a3121e8ddfd433a539b8c9f14bf31ebf108d12e6196e9", "0xaaa"],
       "data": ["0xbbb", "100"],
       "abi": {
         "name": "Transfer",

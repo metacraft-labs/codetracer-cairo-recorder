@@ -95,12 +95,15 @@ enum Commands {
     /// Parses the JSON trace output produced by `snforge --save-trace-data`
     /// and writes a CTFS bundle to `--out-dir`.
     ///
-    /// A trace with a value that is not of its field's type (a payload
-    /// item or syscall argument that is not a felt252, an L1 destination
-    /// wider than 20 bytes, a storage address at or above 2**251, a
-    /// syscall return that does not parse as its `return_kind`) is refused
-    /// whole: the error names the entry, the field and the expected type,
-    /// and no output directory is created.
+    /// A trace with a value it would have to guess at is refused whole:
+    /// a payload item, syscall argument or map key that is not a felt252,
+    /// an L1 destination wider than 20 bytes, a sender that is not a
+    /// contract address, a storage address at or above 2**251, a syscall
+    /// return that does not parse as its `return_kind`, a contract call
+    /// with both or neither of `callee` / `class_hash`, or an event whose
+    /// `abi` does not match its keys and data.  The error names the entry,
+    /// the field and the expected type, and no output directory is
+    /// created.
     TraceStarknet(TraceStarknetArgs),
 
     /// Replay a StarkNet on-chain transaction with tracing.

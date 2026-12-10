@@ -3598,7 +3598,8 @@ fn test_event_test_via_ct_print_full() {
     // `StarknetEvent:<contract>` metadata tag with the structured
     // keys / data lists in source order.
     assert_eq!(
-        text, "StarknetEvent:0xbeef keys=[Transfer, 0xaaa] data=[0xbbb, 100]",
+        text,
+        "StarknetEvent:0xbeef keys=[0x99cd8bde557814842a3121e8ddfd433a539b8c9f14bf31ebf108d12e6196e9, 0xaaa] data=[0xbbb, 100]",
         "io text must carry the canonical StarknetEvent metadata tag plus \
          the structured keys=[…] data=[…] payload"
     );
@@ -7191,6 +7192,11 @@ fn test_syscalls_test_rejects_unparseable_return_values() {
             "syscall get_block_info: return_type and return_fields are missing; a struct return needs both",
         ),
         (
+            serde_json::json!({"type": "syscall", "name": "get_block_info",
+                "return_kind": "struct", "return_type": "BlockInfo"}),
+            "syscall get_block_info: return_fields is missing; a struct return needs both",
+        ),
+        (
             serde_json::json!({"type": "syscall", "name": "check_ecdsa_signature",
                 "return_kind": "bool", "return_value": "yes"}),
             "syscall check_ecdsa_signature: return_value: \"yes\" is not a bool",
@@ -7861,8 +7867,8 @@ fn test_panic_with_felt252_direct_test_via_ct_print_full() {
 
 // --- Spec-correct companions for known recorder gaps ----------------------
 //
-// Each test below asserts what the language-construct coverage plan asks
-// of a fixture the recorder does not yet record that way.  They are
+// Each test below asserts the trace a fixture's program should have, where
+// the recorder does not yet record it that way.  They are
 // `#[ignore]`d so the default run stays green, and each one's ignore
 // reason names the gap; run them with `--ignored` to see the gap.  When a
 // gap closes, its companion passes and its `#[ignore]` comes off.
@@ -7934,21 +7940,24 @@ fn frames(doc: &serde_json::Value) -> Vec<Frame> {
     out
 }
 
-/// A felt-valued record as `0x` hex: an `Int`, or a `BigInt` magnitude.
+/// A felt-valued record as `0x` hex: an `Int`, or a `BigInt` magnitude
+/// (`ct-print --full` gives it as `b_hex`).  A felt is never negative.
 fn felt_hex(v: &serde_json::Value) -> String {
-    match v["kind"].as_str() {
-        Some("Int") => format!("{:#x}", v["i"].as_i64().expect("i")),
+    let hex = match v["kind"].as_str() {
+        Some("Int") => {
+            let i = v["i"].as_i64().expect("i");
+            assert!(i >= 0, "a felt recorded as a negative Int: {v}");
+            format!("{i:x}")
+        }
         Some("BigInt") => {
-            let bytes: Vec<u8> = v["b"]
-                .as_array()
-                .expect("b")
-                .iter()
-                .map(|b| b.as_u64().expect("byte") as u8)
-                .collect();
-            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-            format!("0x{}", hex.trim_start_matches('0'))
+            assert_eq!(v["negative"], false, "a felt recorded as negative: {v}");
+            v["b_hex"].as_str().expect("b_hex").to_string()
         }
         _ => panic!("not a felt-valued record: {v}"),
+    };
+    match hex.trim_start_matches('0') {
+        "" => "0x0".to_string(),
+        digits => format!("0x{digits}"),
     }
 }
 
@@ -8042,7 +8051,7 @@ fn test_felt252_dict_test_insert_get_recorded() {
 /// are call frames with their inputs as args and their outputs typed
 /// felt252, with the values Cairo computes.
 #[test]
-#[ignore = "recorder gap: inlined corelib calls (pedersen, hades_permutation) get no frames, and pedersen results are recorded as 0"]
+#[ignore = "recorder gap: the pedersen and hades_permutation libfunc calls get no frames, and pedersen results are recorded as 0"]
 fn test_hash_builtins_test_call_return_pairs() {
     let (doc, _) = record_and_dump_full(
         "test_hash_builtins_test_call_return_pairs",
@@ -8587,7 +8596,7 @@ fn test_event_test_starknet_event_io_event_with_keys() {
             "EvmEvent",
             "StarknetEvent:0xbeef Transfer { #[key] from: ContractAddress = 0xaaa, \
              to: ContractAddress = 0xbbb, amount: u128 = 100 }",
-            "StarknetEvent:0xbeef keys=[Transfer, 0xaaa] data=[0xbbb, 100]",
+            "StarknetEvent:0xbeef keys=[0x99cd8bde557814842a3121e8ddfd433a539b8c9f14bf31ebf108d12e6196e9, 0xaaa] data=[0xbbb, 100]",
         )]
     );
 }
@@ -8603,11 +8612,36 @@ fn test_event_test_rejects_event_abi_mismatch() {
         serde_json::json!({"type": "event", "contract": "0xbeef", "keys": keys, "data": data,
             "abi": {"name": "Transfer", "kind": "struct", "members": members}})
     };
+    const SEL: &str = "0x99cd8bde557814842a3121e8ddfd433a539b8c9f14bf31ebf108d12e6196e9"; // sn_keccak("Transfer")
     let cases = [
+        (
+            event(vec![member("to", addr, "data")], &[], &["0xbbb"]),
+            "event Transfer: keys is empty; the event's selector comes first",
+        ),
+        (
+            event(vec![member("to", addr, "data")], &["Transfer"], &["0xbbb"]),
+            "event Transfer: keys[0]: \"Transfer\" is not a felt252",
+        ),
+        (
+            event(vec![member("amount", "core::integer::u8", "data")], &[SEL], &["300"]),
+            "event Transfer: data[0]: \"300\" is not a u8",
+        ),
+        (
+            event(vec![member("flag", "core::bool", "data")], &[SEL], &["5"]),
+            "event Transfer: data[0]: \"5\" is not a bool",
+        ),
+        (
+            event(
+                vec![member("from", addr, "key")],
+                &[SEL, "0x7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff00"],
+                &[],
+            ),
+            "event Transfer: keys[1]: \"0x7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff00\" is not a ContractAddress",
+        ),
         (
             event(
                 vec![member("from", addr, "key"), member("to", addr, "data")],
-                &["Transfer"],
+                &[SEL],
                 &["0xbbb"],
             ),
             "event Transfer: abi has 1 key members, but the event has 0 keys after its selector",
@@ -8615,7 +8649,7 @@ fn test_event_test_rejects_event_abi_mismatch() {
         (
             event(
                 vec![member("from", addr, "key"), member("to", addr, "data")],
-                &["Transfer", "0xaaa"],
+                &[SEL, "0xaaa"],
                 &["0xbbb", "100"],
             ),
             "event Transfer: abi has 1 data members, but the event has 2 data felts",
@@ -8623,7 +8657,7 @@ fn test_event_test_rejects_event_abi_mismatch() {
         (
             event(
                 vec![member("amount", "core::integer::u256", "data")],
-                &["Transfer"],
+                &[SEL],
                 &["0x1", "0x0"],
             ),
             "event Transfer: abi member amount: core::integer::u256 is not a one-felt type",
@@ -8631,13 +8665,13 @@ fn test_event_test_rejects_event_abi_mismatch() {
         (
             event(
                 vec![member("inner", "Inner", "nested")],
-                &["Transfer"],
+                &[SEL],
                 &["0x1"],
             ),
             "event Transfer: abi member inner: kind \"nested\" is not key or data",
         ),
         (
-            event(vec![member("to", addr, "data")], &["Transfer"], &["oops"]),
+            event(vec![member("to", addr, "data")], &[SEL], &["oops"]),
             "event Transfer: data[0]: \"oops\" is not a felt252",
         ),
     ];
@@ -8657,4 +8691,47 @@ fn test_event_test_rejects_event_abi_mismatch() {
         assert_eq!(format!("{err:#}"), expected);
         assert!(!out_dir.exists(), "a refused trace leaves no output");
     }
+}
+
+/// Each event member is read as its own type: a signed integer below
+/// zero is its field element `p - |v|` and shows as negative; unsigned
+/// integers, bools and addresses show as the trace gives them.
+#[test]
+fn test_event_test_signed_member_shown_as_signed() {
+    use codetracer_cairo_recorder::starknet::{event_payload, EventAbi, EventAbiMember};
+    let member = |name: &str, ty: &str, kind: &str| EventAbiMember {
+        name: name.to_string(),
+        ty: ty.to_string(),
+        kind: kind.to_string(),
+    };
+    let abi = EventAbi {
+        name: "Moved".to_string(),
+        kind: "struct".to_string(),
+        members: vec![
+            member("delta", "core::integer::i32", "key"),
+            member("step", "core::integer::i8", "data"),
+            member("flag", "core::bool", "data"),
+            member("n", "core::integer::u8", "data"),
+        ],
+    };
+    let keys = [
+        "0x1".to_string(),
+        // p - 5
+        "0x800000000000010fffffffffffffffffffffffffffffffffffffffffffffffc".to_string(),
+    ];
+    let data = ["7".to_string(), "1".to_string(), "255".to_string()];
+    assert_eq!(
+        event_payload(&keys, &data, &abi).expect("a valid event"),
+        "Moved { #[key] delta: i32 = -5, step: i8 = 7, flag: bool = true, n: u8 = 255 }"
+    );
+    // -129 does not fit in an i8.
+    let data = [
+        "0x800000000000010ffffffffffffffffffffffffffffffffffffffffffffff80".to_string(),
+        "0".to_string(),
+        "0".to_string(),
+    ];
+    assert_eq!(
+        format!("{:#}", event_payload(&keys, &data, &abi).expect_err("out of range")),
+        "event Moved: data[0]: \"0x800000000000010ffffffffffffffffffffffffffffffffffffffffffffff80\" is not an i8"
+    );
 }
