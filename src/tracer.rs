@@ -4049,6 +4049,16 @@ fn main() -> felt252 {
     }
 
     #[test]
+    fn test_statement_columns_escaped_quote_after_literal_text() {
+        // The escape can follow other characters of the literal, both in
+        // a string and in a single-quoted short string.
+        let cols = statement_columns_on_line(r#"    let s = "ab\";c"; let t = 1;"#);
+        assert_eq!(cols, vec![5, 23]);
+        let cols = statement_columns_on_line(r"    let m = 'it\'s;'; let t = 1;");
+        assert_eq!(cols, vec![5, 23]);
+    }
+
+    #[test]
     fn test_statement_columns_char_literals() {
         // `'\''` is one char literal and `';'` holds a semicolon: neither
         // splits the statement it sits in.
@@ -4218,6 +4228,7 @@ fn main() -> felt252 {
         assert_eq!(bytes_to_printable_run(b"ab\x00cdefg"), "cdefg");
         // Of two equally long runs the first is kept.
         assert_eq!(bytes_to_printable_run(b"abc\x00def"), "abc");
+        assert_eq!(bytes_to_printable_run(b"abc\x00def\x00"), "abc");
         // Surrounding spaces are trimmed; `~` is printable, DEL is not.
         assert_eq!(bytes_to_printable_run(b"  hi ~  \x7f"), "hi ~");
         assert_eq!(bytes_to_printable_run(b"\x00\x1f"), "");
