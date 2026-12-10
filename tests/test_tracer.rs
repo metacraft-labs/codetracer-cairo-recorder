@@ -4026,6 +4026,9 @@ fn test_trait_impl_test_via_ct_print_full() {
     // surfaces a Void return value.  Pin the kind on each so a
     // regression to the wrong concrete impl (e.g. surfacing the
     // abstract trait method's return shape) flips the assertion.
+    // The Void returns are a known gap, not the specified shape: real
+    // return values are what `test_nested_calls_test_call_exit_returns_real_values`
+    // asserts for the nested-calls program.
     let exit_kinds: Vec<(String, String)> = events
         .iter()
         .filter(|e| e["kind"] == "call_exit")
@@ -7823,4 +7826,370 @@ fn test_panic_with_felt252_direct_test_via_ct_print_full() {
             "exit <toplevel> Void",
         ]
     );
+}
+
+// --- Spec-correct companions for known recorder gaps ----------------------
+//
+// Each test below asserts what the language-construct coverage plan asks
+// of a fixture the recorder does not yet record that way.  They are
+// `#[ignore]`d so the default run stays green, and each one's ignore
+// reason names the gap; run them with `--ignored` to see the gap.  When a
+// gap closes, its companion passes and its `#[ignore]` comes off.
+
+/// One call frame as the trace records it: the bare function name, its
+/// args, the lines its own steps sit on, the variables those steps bind,
+/// and its return value.
+struct Frame {
+    name: String,
+    args: Vec<(String, serde_json::Value)>,
+    lines: Vec<u64>,
+    vars: Vec<(String, serde_json::Value)>,
+    ret: serde_json::Value,
+}
+
+/// Every call frame of `doc`, in call order.
+fn frames(doc: &serde_json::Value) -> Vec<Frame> {
+    let mut out: Vec<Frame> = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    for e in doc["events"].as_array().expect("events") {
+        match e["kind"].as_str().expect("kind") {
+            "call_entry" => {
+                let args = e["args"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|a| {
+                                (
+                                    a["varname"].as_str().unwrap_or_default().to_string(),
+                                    a["value"].clone(),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                out.push(Frame {
+                    name: e["function"]
+                        .as_str()
+                        .expect("function")
+                        .rsplit("::")
+                        .next()
+                        .expect("name")
+                        .to_string(),
+                    args,
+                    lines: Vec::new(),
+                    vars: Vec::new(),
+                    ret: serde_json::Value::Null,
+                });
+                stack.push(out.len() - 1);
+            }
+            "step" => {
+                if let Some(&top) = stack.last() {
+                    out[top].lines.push(e["line"].as_u64().expect("line"));
+                    for v in e["vars"].as_array().expect("vars") {
+                        out[top].vars.push((
+                            v["varname"].as_str().expect("varname").to_string(),
+                            v["value"].clone(),
+                        ));
+                    }
+                }
+            }
+            "call_exit" => {
+                let top = stack.pop().expect("exit without entry");
+                out[top].ret = e["return_value"].clone();
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A felt-valued record as `0x` hex: an `Int`, or a `BigInt` magnitude.
+fn felt_hex(v: &serde_json::Value) -> String {
+    match v["kind"].as_str() {
+        Some("Int") => format!("{:#x}", v["i"].as_i64().expect("i")),
+        Some("BigInt") => {
+            let bytes: Vec<u8> = v["b"]
+                .as_array()
+                .expect("b")
+                .iter()
+                .map(|b| b.as_u64().expect("byte") as u8)
+                .collect();
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            format!("0x{}", hex.trim_start_matches('0'))
+        }
+        _ => panic!("not a felt-valued record: {v}"),
+    }
+}
+
+/// `match` over `Result<Option<u32>, felt252>`: `classify` is called three
+/// times, so it has three frames; each steps only the arm it takes, and the
+/// `Ok(Some(n))` pass binds `n` as a typed Int.
+#[test]
+#[ignore = "recorder gap: a function called repeatedly is recorded as one frame, every match arm is stepped, and match bindings are not recorded"]
+fn test_match_pattern_test_one_step_per_source_line() {
+    let (doc, _) = record_and_dump_full(
+        "test_match_pattern_test_one_step_per_source_line",
+        "match_pattern_test.cairo",
+    )
+    .expect("record match_pattern_test.cairo");
+    let classify: Vec<Frame> = frames(&doc)
+        .into_iter()
+        .filter(|f| f.name == "classify")
+        .collect();
+    assert_eq!(classify.len(), 3, "one frame per call");
+    // Lines: 28 fn, 29 `match input`, 30 `Ok(opt) => match opt`,
+    // 31 `Some(n) => n`, 32 `None => 100`, 34 `Err(_) => 200`.
+    assert_eq!(classify[0].lines, vec![28, 29, 30, 31], "Ok(Some(n)) arm");
+    assert_eq!(classify[1].lines, vec![28, 29, 30, 32], "Ok(None) arm");
+    assert_eq!(classify[2].lines, vec![28, 29, 34], "Err(_) arm");
+    let n: Vec<(&str, &str, i64)> = classify[0]
+        .vars
+        .iter()
+        .map(|(name, v)| {
+            (
+                name.as_str(),
+                v["kind"].as_str().expect("kind"),
+                v["i"].as_i64().unwrap_or(-1),
+            )
+        })
+        .collect();
+    assert!(
+        n.contains(&("n", "Int", 7)),
+        "n bound in the Some arm: {n:?}"
+    );
+    let returns: Vec<i64> = classify
+        .iter()
+        .map(|f| f.ret["i"].as_i64().expect("Int return"))
+        .collect();
+    assert_eq!(returns, vec![7, 100, 200]);
+}
+
+/// `Felt252Dict<u32>`: each `insert` and `get` is a call frame with its key
+/// and value visible, and the dict's squash at the end is a frame too.
+#[test]
+#[ignore = "recorder gap: inlined corelib calls (Felt252Dict insert / get / squash) get no frames of their own"]
+fn test_felt252_dict_test_insert_get_recorded() {
+    let (doc, _) = record_and_dump_full(
+        "test_felt252_dict_test_insert_get_recorded",
+        "felt252_dict_test.cairo",
+    )
+    .expect("record felt252_dict_test.cairo");
+    /// A dict call: its name, its key / value args, and its Int return.
+    type DictCall = (String, Vec<(String, i64)>, Option<i64>);
+    let dict_calls: Vec<DictCall> = frames(&doc)
+        .into_iter()
+        .filter(|f| ["insert", "get", "squash"].contains(&f.name.as_str()))
+        .map(|f| {
+            let args = f
+                .args
+                .iter()
+                .filter(|(name, _)| name == "key" || name == "value")
+                .map(|(name, v)| (name.clone(), v["i"].as_i64().expect("Int arg")))
+                .collect();
+            (f.name, args, f.ret["i"].as_i64())
+        })
+        .collect();
+    let alice = 418_430_673_765; // 'alice'
+    let bob = 6_451_042; // 'bob'
+    let kv = |k: i64, v: i64| vec![("key".to_string(), k), ("value".to_string(), v)];
+    assert_eq!(
+        dict_calls,
+        vec![
+            ("insert".to_string(), kv(alice, 100), None),
+            ("insert".to_string(), kv(bob, 200), None),
+            (
+                "get".to_string(),
+                vec![("key".to_string(), alice)],
+                Some(100)
+            ),
+            ("squash".to_string(), vec![], None),
+        ]
+    );
+}
+
+/// The hash builtins: `pedersen(1, 2)` and `hades_permutation(1, 2, 3)`
+/// are call frames with their inputs as args and their outputs typed
+/// felt252, with the values Cairo computes.
+#[test]
+#[ignore = "recorder gap: inlined corelib calls (pedersen, hades_permutation) get no frames, and pedersen results are recorded as 0"]
+fn test_hash_builtins_test_call_return_pairs() {
+    let (doc, _) = record_and_dump_full(
+        "test_hash_builtins_test_call_return_pairs",
+        "hash_builtins_test.cairo",
+    )
+    .expect("record hash_builtins_test.cairo");
+    let types: Vec<&str> = doc["types"]
+        .as_array()
+        .expect("types")
+        .iter()
+        .map(|t| t.as_str().expect("type"))
+        .collect();
+    let ty = |v: &serde_json::Value| types[v["type_id"].as_u64().expect("type_id") as usize];
+    let all = frames(&doc);
+    let pedersen: Vec<&Frame> = all.iter().filter(|f| f.name == "pedersen").collect();
+    assert_eq!(pedersen.len(), 1, "one pedersen frame");
+    let args: Vec<String> = pedersen[0].args.iter().map(|(_, v)| felt_hex(v)).collect();
+    assert_eq!(args, vec!["0x1", "0x2"]);
+    assert_eq!(ty(&pedersen[0].ret), "felt252");
+    assert_eq!(
+        felt_hex(&pedersen[0].ret),
+        "0x5bb9440e27889a364bcb678b1f679ecd1347acdedcbf36e83494f857cc58026"
+    );
+
+    let hades: Vec<&Frame> = all
+        .iter()
+        .filter(|f| f.name == "hades_permutation")
+        .collect();
+    assert_eq!(hades.len(), 1, "one hades_permutation frame");
+    let args: Vec<String> = hades[0].args.iter().map(|(_, v)| felt_hex(v)).collect();
+    assert_eq!(args, vec!["0x1", "0x2", "0x3"]);
+    let out: Vec<String> = hades[0].ret["elements"]
+        .as_array()
+        .expect("a 3-tuple of felts")
+        .iter()
+        .map(|v| {
+            assert_eq!(ty(v), "felt252");
+            felt_hex(v)
+        })
+        .collect();
+    assert_eq!(
+        out,
+        vec![
+            "0xfa8c9b6742b6176139365833d001e30e932a9bf7456d009b1b174f36d558c5",
+            "0x4f04deca4cb7f9f2bd16b1d25b817ca2d16fba2151e4252a2e2111cde08bfe6",
+            "0x58dde0a2a785b395ee2dc7b60b79e9472ab826e9bb5383a8018b59772964892",
+        ]
+    );
+}
+
+/// A `ByteArray` is a typed Struct (`data`, `pending_word`,
+/// `pending_word_len`) from which the text is recoverable; a short string
+/// is a felt252 Int holding its big-endian ASCII.
+#[test]
+#[ignore = "recorder gap: ByteArray values are not recorded"]
+fn test_byte_array_short_string_test_text_recoverable() {
+    let (doc, _) = record_and_dump_full(
+        "test_byte_array_short_string_test_text_recoverable",
+        "byte_array_short_string_test.cairo",
+    )
+    .expect("record byte_array_short_string_test.cairo");
+    let all = frames(&doc);
+    let main = all.iter().find(|f| f.name == "main").expect("main frame");
+    let greeting = &main
+        .vars
+        .iter()
+        .find(|(name, _)| name == "_greeting")
+        .expect("_greeting recorded")
+        .1;
+    let types: Vec<&str> = doc["types"]
+        .as_array()
+        .expect("types")
+        .iter()
+        .map(|t| t.as_str().expect("type"))
+        .collect();
+    assert_eq!(greeting["kind"].as_str(), Some("Struct"), "{greeting}");
+    assert_eq!(
+        types[greeting["type_id"].as_u64().expect("type_id") as usize],
+        "ByteArray{data,pending_word,pending_word_len}"
+    );
+    let fields = greeting["field_values"].as_array().expect("fields");
+    // "Hello, world!" is 13 bytes: no full 31-byte word, all of it pending.
+    assert_eq!(fields[0]["kind"].as_str(), Some("Sequence"));
+    assert_eq!(fields[0]["elements"].as_array().map(Vec::len), Some(0));
+    assert_eq!(felt_hex(&fields[1]), "0x48656c6c6f2c20776f726c6421");
+    assert_eq!(fields[2]["i"].as_i64(), Some(13));
+
+    let tag = &main
+        .vars
+        .iter()
+        .find(|(name, _)| name == "tag")
+        .expect("tag recorded")
+        .1;
+    assert_eq!(tag["kind"].as_str(), Some("Int"));
+    assert_eq!(tag["i"].as_i64(), Some(91_621_724_999_499), "'STX_OK'");
+}
+
+/// Implicit arguments are recorded as a parameter class of their own: on
+/// `compute`'s frame they carry their Cairo builtin types (`Pedersen`,
+/// `RangeCheck`, `SegmentArena`, `GasBuiltin`, ...) and are never plain
+/// Ints, next to the explicit `a` and `b`.
+#[test]
+#[ignore = "recorder gap: implicit arguments and gas are not recorded"]
+fn test_implicits_test_implicit_args_distinguished() {
+    let (doc, _) = record_and_dump_full(
+        "test_implicits_test_implicit_args_distinguished",
+        "implicits_test.cairo",
+    )
+    .expect("record implicits_test.cairo");
+    let types: Vec<&str> = doc["types"]
+        .as_array()
+        .expect("types")
+        .iter()
+        .map(|t| t.as_str().expect("type"))
+        .collect();
+    let all = frames(&doc);
+    let compute = all
+        .iter()
+        .find(|f| f.name == "compute")
+        .expect("compute frame");
+    const BUILTINS: [&str; 8] = [
+        "GasBuiltin",
+        "System",
+        "Pedersen",
+        "RangeCheck",
+        "SegmentArena",
+        "Bitwise",
+        "Poseidon",
+        "EcOp",
+    ];
+    let mut explicit = Vec::new();
+    let mut implicit = Vec::new();
+    for (name, v) in &compute.args {
+        let ty = types[v["type_id"].as_u64().expect("type_id") as usize];
+        if BUILTINS.contains(&ty) {
+            assert_ne!(v["kind"].as_str(), Some("Int"), "implicit {name} as Int");
+            implicit.push(ty);
+        } else {
+            explicit.push((name.as_str(), v["i"].as_i64().expect("Int arg")));
+        }
+    }
+    for needed in ["Pedersen", "RangeCheck", "SegmentArena"] {
+        assert!(implicit.contains(&needed), "{needed} in {implicit:?}");
+    }
+    assert_eq!(explicit, vec![("a", 1), ("b", 2)]);
+}
+
+/// A program that panics: the trace ends at the panic.  No step follows
+/// the panicking call in its callers; after the `Error` io_event only the
+/// frames' exits remain.
+#[test]
+#[ignore = "recorder gap: a step is recorded on the line after a panicking call"]
+fn test_panic_with_felt252_direct_test_trace_ends_at_panic() {
+    let (doc, _) = record_and_dump_full(
+        "test_panic_with_felt252_direct_test_trace_ends_at_panic",
+        "panic_with_felt252_direct_test.cairo",
+    )
+    .expect("record panic_with_felt252_direct_test.cairo");
+    let events = doc["events"].as_array().expect("events");
+    let last_step = events
+        .iter()
+        .rposition(|e| e["kind"] == "step")
+        .expect("steps");
+    assert_eq!(
+        events[last_step]["line"].as_u64(),
+        Some(10),
+        "the last step is the panicking call on line 10"
+    );
+    let tail: Vec<&str> = events[last_step + 1..]
+        .iter()
+        .map(|e| e["kind"].as_str().expect("kind"))
+        .collect();
+    assert_eq!(
+        tail,
+        vec!["io", "call_exit", "call_exit", "call_exit", "call_exit"],
+        "the Error event, then the four exits"
+    );
+    let io = &events[last_step + 1];
+    assert_eq!(io["io_kind"].as_str(), Some("Error"));
+    assert_eq!(io["metadata"].as_str(), Some("CairoPanic"));
 }
