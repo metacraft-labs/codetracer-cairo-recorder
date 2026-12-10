@@ -132,6 +132,11 @@ the two backends' execution. On `flow_test.cairo` (29 statements) execution is
 under a millisecond everywhere, and Native's ~128 ms of compilation is the whole
 cost.
 
+The Native figures leave out the sierra-emu pre-pass that `record --backend
+native` runs first to refuse runs with a live array (see `run_native` in
+`src/backend.rs`): a native recording costs at least a full sierra-emu run on top
+of the Native phases above.
+
 What the figures say:
 
 * With the trace dump on, native code is slower than CASM: every statement calls
