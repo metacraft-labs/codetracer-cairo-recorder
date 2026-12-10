@@ -51,16 +51,18 @@ fn median(mut v: Vec<Duration>) -> Duration {
 }
 
 impl BenchReport {
-    fn total(&self, backend: &str, exclude_compile: bool) -> Duration {
+    fn sum(&self, backend: &str, keep: impl Fn(&str) -> bool) -> f64 {
         self.phases
             .iter()
-            .filter(|p| p.backend == backend)
-            .filter(|p| !exclude_compile || !p.phase.contains("compile") && p.phase != "jit")
-            .map(|p| p.median)
+            .filter(|p| p.backend == backend && keep(p.phase))
+            .map(|p| p.median.as_secs_f64())
             .sum()
     }
 
     /// A plain-text table, with each backend's figures relative to CASM.
+    /// The CTFS conversion is left out of the ratios: CASM's row has no
+    /// conversion of its own, and the writer's cost does not depend on the
+    /// backend that produced the trace.
     pub fn to_text(&self) -> String {
         let mut s = format!(
             "program: {}\nrepetitions (median): {}\nSierra statements executed: {}\nCASM steps: {}\n\n",
@@ -78,17 +80,17 @@ impl BenchReport {
                 p.median.as_secs_f64() * 1e3
             ));
         }
-        let casm_all = self.total("casm", false).as_secs_f64();
-        let casm_run = self.total("casm", true).as_secs_f64();
-        s.push_str("\nrelative to CASM (x = backend time / CASM time)\n");
+        let is_compile = |p: &str| p.contains("compile") || p == "jit";
+        let is_run = |p: &str| !is_compile(p) && !p.contains("CTFS");
+        let casm_run = self.sum("casm", is_run);
+        let casm_all = self.sum("casm", |p| !p.contains("CTFS"));
+        s.push_str("\nrelative to CASM (backend time / CASM time; CTFS conversion excluded)\n");
         for b in ["casm", "native", "sierra-emu"] {
-            let all = self.total(b, false).as_secs_f64();
-            let run = self.total(b, true).as_secs_f64();
             s.push_str(&format!(
-                "{:<12} end-to-end {:>9.2}x   execute+trace(+convert) only {:>9.2}x\n",
+                "{:<12} execute+trace {:>9.2}x   compile+execute+trace {:>9.2}x\n",
                 b,
-                all / casm_all,
-                run / casm_run
+                self.sum(b, is_run) / casm_run,
+                self.sum(b, |p| !p.contains("CTFS")) / casm_all
             ));
         }
         s
