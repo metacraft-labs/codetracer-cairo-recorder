@@ -6624,3 +6624,176 @@ fn test_l1_messaging_test_rejects_destination_wider_than_20_bytes() {
         );
     }
 }
+
+// ===========================================================================
+// Named pins for construct-coverage clauses that the per-fixture
+// `_via_ct_print_full` tests above do not assert on their own.
+// ===========================================================================
+
+/// Every struct value in `struct_test.cairo` is a `ValueRecord::Struct`
+/// whose type is the struct's own entry in the type table, and that entry
+/// names the fields in declaration order (`Point{x,y}`), so the fields
+/// are visible by name.  Neither struct may fall through to an `Int`,
+/// `String` or `Raw` value.
+#[test]
+fn test_struct_test_uses_struct_value_record() {
+    let (doc, _) = record_and_dump_full(
+        "test_struct_test_uses_struct_value_record",
+        "struct_test.cairo",
+    )
+    .expect("record struct_test.cairo");
+
+    let types: Vec<&str> = doc["types"]
+        .as_array()
+        .expect("types array")
+        .iter()
+        .map(|v| v.as_str().expect("type name str"))
+        .collect();
+    assert_eq!(types, vec!["felt252", "Point{x,y}"]);
+
+    // Every recorded value of `origin` / `shift`, in step order, with its
+    // type resolved through the type table.
+    let mut structs: Vec<(String, String, String, Vec<(String, i64)>)> = Vec::new();
+    for ev in doc["events"].as_array().expect("events array") {
+        if ev["kind"] != "step" {
+            continue;
+        }
+        for v in ev["vars"].as_array().expect("step.vars array") {
+            let name = v["varname"].as_str().expect("varname str");
+            if name != "origin" && name != "shift" {
+                continue;
+            }
+            let value = &v["value"];
+            let type_name = types[value["type_id"].as_u64().expect("type_id") as usize];
+            let fields = value["field_values"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{name} must carry field_values; got {value}"))
+                .iter()
+                .map(|f| {
+                    let type_id = f["type_id"].as_u64().expect("field type_id") as usize;
+                    (
+                        types[type_id].to_string(),
+                        f["i"]
+                            .as_i64()
+                            .unwrap_or_else(|| panic!("field must be Int: {f}")),
+                    )
+                })
+                .collect();
+            structs.push((
+                name.to_string(),
+                value["kind"].as_str().expect("kind").to_string(),
+                type_name.to_string(),
+                fields,
+            ));
+        }
+    }
+    let felt = |i: i64| ("felt252".to_string(), i);
+    assert_eq!(
+        structs,
+        vec![
+            (
+                "origin".to_string(),
+                "Struct".to_string(),
+                "Point{x,y}".to_string(),
+                vec![felt(3), felt(4)],
+            ),
+            (
+                "shift".to_string(),
+                "Struct".to_string(),
+                "Point{x,y}".to_string(),
+                vec![felt(10), felt(20)],
+            ),
+        ]
+    );
+}
+
+/// Both ways a Cairo program panics with a felt252 payload surface as one
+/// `Error` io_event tagged `CairoPanic`, with the decoded message in its
+/// text, and the bindings made before the panic keep their source values:
+///
+/// * `panic_with_felt252_test.cairo` fails an `assert!` (`a = 7` before
+///   the panic, message `value was zero`);
+/// * `panic_with_felt252_direct_test.cairo` calls `panic_with_felt252`
+///   (`a = 41` before the panic, message `OVERFLOW`).
+///
+/// No binding after the panic site gets a value (`b` is never bound),
+/// and every frame on the panic path returns nothing.
+#[test]
+fn test_panic_with_felt252_test_io_event_with_real_locals() {
+    let cases: [(&str, &str, i64, &str); 2] = [
+        (
+            "panic_with_felt252_test.cairo",
+            "require_positive",
+            7,
+            "Cairo program panicked with 4 value(s): \
+             [1997209042069643135709344952807065910992472029923670688473712229447419591075, \
+             0, 2401043031297720263814924588118639, 14] message=\"value was zero\"",
+        ),
+        (
+            "panic_with_felt252_direct_test.cairo",
+            "overflow",
+            41,
+            "Cairo program panicked with 1 value(s): [5716832996662464343] \
+             message=\"OVERFLOW\"",
+        ),
+    ];
+    for (program, panicking_fn, a, text) in cases {
+        let (doc, source_path) = record_and_dump_full(
+            "test_panic_with_felt252_test_io_event_with_real_locals",
+            program,
+        )
+        .expect("record panic fixture");
+        assert_metadata_program_ends_with(&doc, &source_path);
+        let events = doc["events"].as_array().expect("events array");
+
+        let io: Vec<(&str, &str, &str)> = events
+            .iter()
+            .filter(|e| e["kind"] == "io")
+            .map(|e| {
+                (
+                    e["io_kind"].as_str().expect("io_kind"),
+                    e["metadata"].as_str().expect("metadata"),
+                    e["text"].as_str().expect("text"),
+                )
+            })
+            .collect();
+        assert_eq!(io, vec![("Error", "CairoPanic", text)], "{program}");
+
+        assert_eq!(
+            observed_var_sequence(&doc),
+            vec![("a".to_string(), a)],
+            "{program}: only the binding before the panic has a value"
+        );
+
+        let exits: Vec<(String, String)> = events
+            .iter()
+            .filter(|e| e["kind"] == "call_exit")
+            .map(|e| {
+                (
+                    e["function"]
+                        .as_str()
+                        .expect("function")
+                        .rsplit("::")
+                        .next()
+                        .expect("name")
+                        .to_string(),
+                    e["return_value"]["kind"]
+                        .as_str()
+                        .expect("kind")
+                        .to_string(),
+                )
+            })
+            .collect();
+        let void = |f: &str| (f.to_string(), "Void".to_string());
+        assert_eq!(
+            exits,
+            vec![
+                void(panicking_fn),
+                void("compute"),
+                void("main"),
+                void("<toplevel>")
+            ],
+            "{program}"
+        );
+    }
+}
