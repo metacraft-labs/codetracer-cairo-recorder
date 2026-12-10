@@ -1401,19 +1401,23 @@ pub fn find_entry_point<'a>(
 
 /// Re-execute the entry point identified by `(class, selector)` locally
 /// using [`SierraCasmRunner`], passing `calldata` as the entry point's
-/// felt252 arguments.
+/// `Span<felt252>` calldata argument.
 ///
 /// Steps:
 ///   1. Extract the Sierra program from the fetched contract class via
 ///      [`SierraContractClass::extract_sierra_program`] (with debug
-///      info so function names round-trip back to source).
+///      info so function names round-trip back to source), and name
+///      the `PanicResult` user type the runner reads the entry point's
+///      result through: the class's felt252 encoding drops that name.
 ///   2. Build a [`SierraCasmRunner`] with default Starknet contracts
 ///      info / no profiler.
 ///   3. Look up the entry point in the program by `function_idx`
 ///      (resolved from the selector against
 ///      [`ContractEntryPoints`]).
 ///   4. Convert each calldata felt (accepted as `0x`-prefixed or bare
-///      decimal) into a [`cairo_lang_runner::Arg`] and invoke
+///      decimal) into a [`cairo_lang_runner::Arg`], pass them as one
+///      array argument (the `Span<felt252>` an entry point takes its
+///      calldata in), and invoke
 ///      [`SierraCasmRunner::run_function_with_starknet_context`] with
 ///      a fresh [`StarknetState`].
 ///
@@ -1433,14 +1437,34 @@ pub fn reexecute_entry_point(
     calldata: &[String],
 ) -> Result<ReexecutionResult> {
     use cairo_lang_runner::{Arg, SierraCasmRunner, StarknetState};
+    use cairo_lang_sierra::ids::UserTypeId;
+    use cairo_lang_sierra::program::GenericArg;
     use cairo_lang_utils::ordered_hash_map::OrderedHashMap;
 
     let entry_point = find_entry_point(class, selector)?;
     let function_idx = entry_point.function_idx;
 
-    let extracted = class
+    let mut extracted = class
         .extract_sierra_program(true)
         .map_err(|e| eyre!("failed to extract Sierra program from class: {e:?}"))?;
+
+    // An entry point returns its `Span<felt252>` wrapped in a
+    // `PanicResult`, which the runner recognises by that user type's
+    // name.  A class's felt252 encoding keeps only the hash of the name,
+    // and debug info (absent on chain) does not restore it, so name the
+    // user type whose id is that hash.
+    let panic_result = UserTypeId::from_string(
+        "core::panics::PanicResult::<(core::array::Span::<core::felt252>,)>",
+    );
+    for decl in &mut extracted.program.type_declarations {
+        for arg in &mut decl.long_id.generic_args {
+            if let GenericArg::UserType(user_type) = arg {
+                if user_type.id == panic_result.id {
+                    user_type.debug_name.clone_from(&panic_result.debug_name);
+                }
+            }
+        }
+    }
 
     let function = extracted
         .program
@@ -1458,12 +1482,15 @@ pub fn reexecute_entry_point(
     let runner = SierraCasmRunner::new(extracted.program, None, OrderedHashMap::default(), None)
         .map_err(|e| eyre!("failed to build SierraCasmRunner: {e}"))?;
 
-    let mut args: Vec<Arg> = Vec::with_capacity(calldata.len());
+    let mut felts: Vec<Arg> = Vec::with_capacity(calldata.len());
     for item in calldata {
         let felt =
             parse_felt(item).with_context(|| format!("failed to parse calldata felt: {item}"))?;
-        args.push(Arg::Value(felt));
+        felts.push(Arg::Value(felt));
     }
+    // A Starknet entry point takes its calldata as one `Span<felt252>`,
+    // which the runner builds from a single `Arg::Array`.
+    let args = vec![Arg::Array(felts)];
 
     let result = runner
         .run_function_with_starknet_context(&function, args, None, StarknetState::default())
