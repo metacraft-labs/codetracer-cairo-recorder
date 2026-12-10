@@ -241,4 +241,87 @@ mod tests {
         let stdin = PathBuf::from("<stdin>");
         assert!(read_line_lengths_for_path(&stdin).is_empty());
     }
+
+    #[test]
+    fn test_column_for_line_offset_is_one_based() {
+        let map = SourceMap::from_source(&PathBuf::from("t.cairo"), "let a = 1; let b = 2;\n");
+        // Byte 0 of a line is column 1; byte 11 is column 12.
+        assert_eq!(map.column_for_line_offset(1, 0), 1);
+        assert_eq!(map.column_for_line_offset(1, 11), 12);
+        assert_eq!(map.column_for_line_offset(3, 4), 5);
+    }
+
+    #[test]
+    fn test_column_for_line_offset_line_zero_degrades_to_column_one() {
+        let map = SourceMap::from_source(&PathBuf::from("t.cairo"), "abc\n");
+        assert_eq!(map.column_for_line_offset(0, 0), 1);
+        assert_eq!(map.column_for_line_offset(0, 7), 1);
+    }
+
+    #[test]
+    fn test_source_code_returns_original_text() {
+        let source = "fn main() {\n    let x = 1;\n}\n";
+        let map = SourceMap::from_source(&PathBuf::from("t.cairo"), source);
+        assert_eq!(map.source_code(), source);
+    }
+
+    /// Write `contents` to a fresh file named `name` and return
+    /// `read_line_lengths_for_path` for it.
+    fn line_lengths_of_file(name: &str, contents: &[u8]) -> Vec<u32> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(name);
+        std::fs::write(&path, contents).expect("write source file");
+        read_line_lengths_for_path(&path)
+    }
+
+    #[test]
+    fn test_read_line_lengths_trailing_newline() {
+        assert_eq!(
+            line_lengths_of_file("t.cairo", b"abc\nde\nf\n"),
+            vec![3, 2, 1]
+        );
+    }
+
+    #[test]
+    fn test_read_line_lengths_no_final_newline() {
+        assert_eq!(line_lengths_of_file("t.cairo", b"abc\nde"), vec![3, 2]);
+    }
+
+    #[test]
+    fn test_read_line_lengths_blank_lines_and_crlf() {
+        // Empty lines count as zero-length lines; `\r` belongs to its line.
+        assert_eq!(
+            line_lengths_of_file("t.cairo", b"abc\r\n\nx\n"),
+            vec![4, 0, 1]
+        );
+    }
+
+    #[test]
+    fn test_read_line_lengths_empty_file_is_one_empty_line() {
+        assert_eq!(line_lengths_of_file("t.cairo", b""), vec![0]);
+    }
+
+    #[test]
+    fn test_read_line_lengths_matches_source_map_for_newline_terminated_file() {
+        let source = "fn main() {\r\n    let x = 1;\n\n}\n";
+        let map = SourceMap::from_source(&PathBuf::from("t.cairo"), source);
+        assert_eq!(
+            line_lengths_of_file("t.cairo", source.as_bytes()),
+            map.line_lengths()
+        );
+    }
+
+    #[test]
+    fn test_read_line_lengths_missing_file_is_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(read_line_lengths_for_path(&dir.path().join("absent.cairo")).is_empty());
+    }
+
+    /// Only a whole `<...>` marker is synthetic: an on-disk file whose
+    /// name merely ends in `>` is still read.
+    #[cfg(unix)]
+    #[test]
+    fn test_read_line_lengths_reads_file_named_like_half_a_marker() {
+        assert_eq!(line_lengths_of_file("out>", b"ab\n"), vec![2]);
+    }
 }
