@@ -5745,8 +5745,9 @@ fn test_interface_dispatcher_test_via_ct_print_full() {
     // Sanity-check the parsed entry shape: 4 contract_call entries —
     // direct call into host, dispatcher-mediated balance_of, direct
     // call into host (forward_transfer), dispatcher-mediated
-    // transfer.
-    assert_eq!(entries.len(), 4, "expected 4 entries; got {entries:?}");
+    // transfer, direct call into host (check_balance_via_class),
+    // library call (balance_of through a class hash).
+    assert_eq!(entries.len(), 6, "expected 6 entries; got {entries:?}");
 
     codetracer_cairo_recorder::starknet::write_starknet_trace(&trace_path, &entries, &out_dir)
         .expect("write_starknet_trace should succeed");
@@ -5793,6 +5794,8 @@ fn test_interface_dispatcher_test_via_ct_print_full() {
             "IToken::0xt0ken::balance_of",
             "0xca11::forward_transfer",
             "IToken::0xt0ken::transfer",
+            "0xca11::check_balance_via_class",
+            "IToken::balance_of",
         ]
     );
 
@@ -5808,14 +5811,14 @@ fn test_interface_dispatcher_test_via_ct_print_full() {
     assert_eq!(types, vec!["felt252"]);
 
     let counts = &doc["counts"];
-    // 4 entries → 4 call frames + 4 register_step (one per entry) +
-    // implicit start() step at line 1 = 5 step events.  No
+    // 6 entries → 6 call frames + 6 register_step (one per entry) +
+    // implicit start() step at line 1 = 7 step events.  No
     // storage_read / storage_write entries → 0 io_events.
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(counts["calls"].as_u64(), Some(5), "calls; counts={counts}");
-    assert_eq!(counts["steps"].as_u64(), Some(5), "steps; counts={counts}");
+    assert_eq!(counts["calls"].as_u64(), Some(7), "calls; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(7), "steps; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(0),
@@ -5823,11 +5826,11 @@ fn test_interface_dispatcher_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 5 steps + 5 call_entry + 5 call_exit = 15 events.
+    // 7 steps + 7 call_entry + 7 call_exit = 21 events.
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 15, "events.len()");
+    assert_eq!(events.len(), 21, "events.len()");
 
     // ----- Per-call dispatcher_trait arg shape -----------------------
     // Walk every call_entry and surface the `dispatcher_trait` arg
@@ -5865,6 +5868,8 @@ fn test_interface_dispatcher_test_via_ct_print_full() {
                 "IToken::0xt0ken::transfer".to_string(),
                 Some("IToken".to_string()),
             ),
+            ("0xca11::check_balance_via_class".to_string(), None),
+            ("IToken::balance_of".to_string(), Some("IToken".to_string())),
         ]
     );
 
@@ -5937,6 +5942,30 @@ fn test_interface_dispatcher_test_via_ct_print_full() {
                     ("calldata0".to_string(), "0xb0b".to_string()),
                     ("calldata1".to_string(), "100".to_string()),
                     ("dispatcher_trait".to_string(), "IToken".to_string()),
+                ],
+            ),
+            (
+                "0xca11::check_balance_via_class".to_string(),
+                vec![
+                    ("caller".to_string(), "0x1".to_string()),
+                    ("callee".to_string(), "0xca11".to_string()),
+                    (
+                        "selector".to_string(),
+                        "check_balance_via_class".to_string()
+                    ),
+                    ("calldata0".to_string(), "0x70c3".to_string()),
+                    ("calldata1".to_string(), "0xa11ce".to_string()),
+                ],
+            ),
+            (
+                "IToken::balance_of".to_string(),
+                vec![
+                    ("caller".to_string(), "0xca11".to_string()),
+                    ("class_hash".to_string(), "0x70c3".to_string()),
+                    ("selector".to_string(), "balance_of".to_string()),
+                    ("calldata0".to_string(), "0xa11ce".to_string()),
+                    ("dispatcher_trait".to_string(), "IToken".to_string()),
+                    ("call_kind".to_string(), "LibraryCall".to_string()),
                 ],
             ),
         ]
@@ -8309,4 +8338,221 @@ fn test_component_test_component_storage_path_visible() {
         ("address".to_string(), format!("Raw:{slot}")),
     ];
     assert_eq!(storage_args, vec![named.clone(), named]);
+}
+
+/// `Dispatcher` and `LibraryDispatcher` calls both surface as
+/// cross-contract call frames with their selector and calldata.  A
+/// `Dispatcher` call names the called contract (`callee`); a
+/// `LibraryDispatcher` call has a class hash in its place, is tagged
+/// `call_kind = LibraryCall`, and is named `<trait>::<selector>`.  The
+/// library code runs in the caller's context, so it has no callee.
+#[test]
+fn test_interface_dispatcher_test_cross_contract_call_recorded() {
+    let doc = starknet_full_dump(
+        "test_interface_dispatcher_test_cross_contract_call_recorded",
+        "interface_dispatcher_test_trace.json",
+    );
+    let calls: Vec<(String, Vec<String>)> = doc["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|e| e["kind"] == "call_entry" && e["function"] != "<toplevel>")
+        .map(|e| {
+            let args = e["args"]
+                .as_array()
+                .expect("args")
+                .iter()
+                .map(|a| {
+                    format!(
+                        "{}={}",
+                        a["varname"].as_str().expect("varname"),
+                        a["value"]["text"].as_str().expect("String arg")
+                    )
+                })
+                .collect();
+            (e["function"].as_str().expect("function").to_string(), args)
+        })
+        .collect();
+    let call = |name: &str, args: &[&str]| -> (String, Vec<String>) {
+        (
+            name.to_string(),
+            args.iter().map(|a| a.to_string()).collect(),
+        )
+    };
+    assert_eq!(
+        calls,
+        vec![
+            call(
+                "0xca11::check_balance",
+                &[
+                    "caller=0x1",
+                    "callee=0xca11",
+                    "selector=check_balance",
+                    "calldata0=0xa11ce"
+                ],
+            ),
+            call(
+                "IToken::0xt0ken::balance_of",
+                &[
+                    "caller=0xca11",
+                    "callee=0xt0ken",
+                    "selector=balance_of",
+                    "calldata0=0xa11ce",
+                    "dispatcher_trait=IToken",
+                ],
+            ),
+            call(
+                "0xca11::forward_transfer",
+                &[
+                    "caller=0x1",
+                    "callee=0xca11",
+                    "selector=forward_transfer",
+                    "calldata0=0xb0b",
+                    "calldata1=100",
+                ],
+            ),
+            call(
+                "IToken::0xt0ken::transfer",
+                &[
+                    "caller=0xca11",
+                    "callee=0xt0ken",
+                    "selector=transfer",
+                    "calldata0=0xb0b",
+                    "calldata1=100",
+                    "dispatcher_trait=IToken",
+                ],
+            ),
+            call(
+                "0xca11::check_balance_via_class",
+                &[
+                    "caller=0x1",
+                    "callee=0xca11",
+                    "selector=check_balance_via_class",
+                    "calldata0=0x70c3",
+                    "calldata1=0xa11ce",
+                ],
+            ),
+            call(
+                "IToken::balance_of",
+                &[
+                    "caller=0xca11",
+                    "class_hash=0x70c3",
+                    "selector=balance_of",
+                    "calldata0=0xa11ce",
+                    "dispatcher_trait=IToken",
+                    "call_kind=LibraryCall",
+                ],
+            ),
+        ]
+    );
+}
+
+/// A `contract_call` names either the called contract or, for a library
+/// call, a class hash: never both and never neither.  A class hash must
+/// be a felt.
+#[test]
+fn test_interface_dispatcher_test_rejects_ambiguous_call_target() {
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let cases = [
+        (
+            serde_json::json!({"type": "contract_call", "caller": "0x1", "callee": "0xca11",
+                "class_hash": "0x70c3", "selector": "balance_of", "calldata": []}),
+            "contract_call balance_of: callee and class_hash are both set; a call names one",
+        ),
+        (
+            serde_json::json!({"type": "contract_call", "caller": "0x1",
+                "selector": "balance_of", "calldata": []}),
+            "contract_call balance_of: callee is missing; expected a contract address, or a class_hash for a library call",
+        ),
+        (
+            serde_json::json!({"type": "contract_call", "caller": "0x1", "class_hash": "0xclass",
+                "selector": "balance_of", "calldata": []}),
+            "contract_call balance_of: class_hash: \"0xclass\" is not a felt252",
+        ),
+    ];
+    for (i, (entry, expected)) in cases.into_iter().enumerate() {
+        let trace_path = tmp_dir.path().join(format!("trace{i}.json"));
+        let json = serde_json::json!({"contract_address": "0xca11", "entries": [entry]});
+        std::fs::write(&trace_path, json.to_string()).unwrap();
+        let entries = codetracer_cairo_recorder::starknet::parse_snforge_trace(&trace_path)
+            .expect("the entry parses");
+        let out_dir = tmp_dir.path().join(format!("traces{i}"));
+        let err = codetracer_cairo_recorder::starknet::write_starknet_trace(
+            &trace_path,
+            &entries,
+            &out_dir,
+        )
+        .expect_err(expected);
+        assert_eq!(format!("{err:#}"), expected);
+        assert!(!out_dir.exists(), "a refused trace leaves no output");
+    }
+}
+
+/// A library call runs in its caller's context, so a syscall after it
+/// still belongs to the calling contract and is named after it.  The
+/// legacy event converter names the library call by its class hash.
+#[test]
+fn test_interface_dispatcher_test_library_call_keeps_caller_context() {
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let trace_path = tmp_dir.path().join("trace.json");
+    let json = serde_json::json!({"contract_address": "0x1", "entries": [
+        {"type": "contract_call", "caller": "0x1", "callee": "0xca11",
+         "selector": "check_balance_via_class", "calldata": []},
+        {"type": "contract_call", "caller": "0xca11", "class_hash": "0x70c3",
+         "selector": "balance_of", "calldata": []},
+        {"type": "syscall", "name": "get_caller_address",
+         "return_kind": "address", "return_value": "0x1"},
+    ]});
+    std::fs::write(&trace_path, json.to_string()).unwrap();
+    let entries =
+        codetracer_cairo_recorder::starknet::parse_snforge_trace(&trace_path).expect("parse trace");
+    let legacy: Vec<String> = codetracer_cairo_recorder::starknet::convert_snforge_trace(&entries)
+        .iter()
+        .filter_map(|e| match e {
+            codetracer_cairo_recorder::starknet::TraceEvent::Call { name } => Some(name.clone()),
+            codetracer_cairo_recorder::starknet::TraceEvent::Variable { name, value }
+                if name == "class_hash" || name == "callee" =>
+            {
+                Some(format!("{name}={value}"))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        &legacy[..4],
+        [
+            "0xca11::check_balance_via_class",
+            "callee=0xca11",
+            "0x70c3::balance_of",
+            "class_hash=0x70c3",
+        ]
+    );
+
+    let ct_print =
+        require_ct_print("test_interface_dispatcher_test_library_call_keeps_caller_context");
+    let out_dir = tmp_dir.path().join("traces");
+    codetracer_cairo_recorder::starknet::write_starknet_trace(&trace_path, &entries, &out_dir)
+        .expect("write_starknet_trace should succeed");
+    let ct_files = ct_files_in(&out_dir);
+    let output = Command::new(&ct_print)
+        .args(["--full", "--strip-paths"])
+        .arg(&ct_files[0])
+        .output()
+        .expect("failed to run ct-print --full");
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    let functions: Vec<&str> = doc["functions"]
+        .as_array()
+        .expect("functions")
+        .iter()
+        .map(|f| f.as_str().expect("function"))
+        .collect();
+    assert_eq!(
+        functions,
+        vec![
+            "<toplevel>",
+            "0xca11::check_balance_via_class",
+            "0x70c3::balance_of",
+            "0xca11::get_caller_address",
+        ]
+    );
 }

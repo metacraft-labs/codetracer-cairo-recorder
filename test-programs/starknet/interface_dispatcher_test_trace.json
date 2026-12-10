@@ -31,6 +31,21 @@
       "selector": "transfer",
       "calldata": ["0xb0b", "100"],
       "dispatcher_trait": "IToken"
+    },
+    {
+      "type": "contract_call",
+      "caller": "0x1",
+      "callee": "0xca11",
+      "selector": "check_balance_via_class",
+      "calldata": ["0x70c3", "0xa11ce"]
+    },
+    {
+      "type": "contract_call",
+      "caller": "0xca11",
+      "class_hash": "0x70c3",
+      "selector": "balance_of",
+      "calldata": ["0xa11ce"],
+      "dispatcher_trait": "IToken"
     }
   ]
 }

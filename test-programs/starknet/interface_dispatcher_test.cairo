@@ -34,8 +34,10 @@ trait IToken<TContractState> {
 
 #[starknet::contract]
 mod Caller {
-    use super::{ITokenDispatcher, ITokenDispatcherTrait};
-    use starknet::ContractAddress;
+    use super::{
+        ITokenDispatcher, ITokenDispatcherTrait, ITokenLibraryDispatcher,
+    };
+    use starknet::{ClassHash, ContractAddress};
 
     #[storage]
     struct Storage {
@@ -57,6 +59,15 @@ mod Caller {
             let token = ITokenDispatcher { contract_address: self.token_address.read() };
             token.transfer(recipient, amount)
         }
+
+        // A library call: the class's code runs in this contract's
+        // context through `library_call_syscall`, so there is a class
+        // hash and no callee contract.
+        fn check_balance_via_class(
+            self: @ContractState, class_hash: ClassHash, who: ContractAddress,
+        ) -> u256 {
+            ITokenLibraryDispatcher { class_hash }.balance_of(who)
+        }
     }
 }
 
@@ -71,4 +82,9 @@ trait ICaller<TContractState> {
         recipient: starknet::ContractAddress,
         amount: u256,
     ) -> bool;
+    fn check_balance_via_class(
+        self: @TContractState,
+        class_hash: starknet::ClassHash,
+        who: starknet::ContractAddress,
+    ) -> u256;
 }

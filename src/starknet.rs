@@ -60,10 +60,21 @@ pub enum TraceEntry {
     /// whether the call is direct (visibility known) or mediated by
     /// a dispatcher (trait known).  When both are absent the
     /// pre-round-5 contract is preserved.
+    ///
+    /// A library call (`LibraryDispatcher`, `library_call_syscall`) runs
+    /// a class's code in the caller's own context, so it has a
+    /// `class_hash` instead of a `callee`; an entry names exactly one of
+    /// the two.  The converter records it as the same call frame, named
+    /// `<dispatcher_trait>::<selector>` (or `<class_hash>::<selector>`),
+    /// with a `class_hash` arg in place of `callee` and a `call_kind`
+    /// arg of `LibraryCall`.
     #[serde(rename = "contract_call")]
     ContractCall {
         caller: String,
+        #[serde(default)]
         callee: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        class_hash: String,
         selector: String,
         calldata: Vec<String>,
         #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -336,6 +347,28 @@ pub fn validate_snforge_entries(entries: &[TraceEntry]) -> Result<()> {
                     .find(|(_, item)| felt_bytes(item).is_none())
                 {
                     return Err(eyre!("l1_message payload[{i}]: {item:?} is not a felt252"));
+                }
+            }
+            TraceEntry::ContractCall {
+                callee,
+                class_hash,
+                selector,
+                ..
+            } => {
+                if !callee.is_empty() && !class_hash.is_empty() {
+                    return Err(eyre!(
+                        "contract_call {selector}: callee and class_hash are both set; a call names one"
+                    ));
+                }
+                if callee.is_empty() && class_hash.is_empty() {
+                    return Err(eyre!(
+                        "contract_call {selector}: callee is missing; expected a contract address, or a class_hash for a library call"
+                    ));
+                }
+                if !class_hash.is_empty() && felt_bytes(class_hash).is_none() {
+                    return Err(eyre!(
+                        "contract_call {selector}: class_hash: {class_hash:?} is not a felt252"
+                    ));
                 }
             }
             TraceEntry::Syscall { name, args, .. } => {
@@ -663,11 +696,19 @@ pub fn convert_snforge_trace(entries: &[TraceEntry]) -> Vec<TraceEvent> {
             TraceEntry::ContractCall {
                 caller,
                 callee,
+                class_hash,
                 selector,
                 calldata,
                 ..
             } => {
-                let name = format!("{}::{}", callee, selector);
+                // A library call names its class hash where a contract
+                // call names its callee.
+                let (target, target_value) = if class_hash.is_empty() {
+                    ("callee", callee)
+                } else {
+                    ("class_hash", class_hash)
+                };
+                let name = format!("{}::{}", target_value, selector);
                 events.push(TraceEvent::Step { line });
                 events.push(TraceEvent::Call { name });
                 events.push(TraceEvent::Variable {
@@ -675,8 +716,8 @@ pub fn convert_snforge_trace(entries: &[TraceEntry]) -> Vec<TraceEvent> {
                     value: caller.clone(),
                 });
                 events.push(TraceEvent::Variable {
-                    name: "callee".to_string(),
-                    value: callee.clone(),
+                    name: target.to_string(),
+                    value: target_value.clone(),
                 });
                 events.push(TraceEvent::Variable {
                     name: "selector".to_string(),
@@ -928,19 +969,25 @@ pub fn write_starknet_trace(
     // `contract_address` before any contract call.
     let mut current_contract = entry_contract;
     for (line, entry) in (1_u32..).zip(entries.iter()) {
+        // A library call runs in the caller's context: the frames after
+        // it still belong to the calling contract.
         if let TraceEntry::ContractCall { callee, .. } = entry {
-            current_contract = callee.clone();
+            if !callee.is_empty() {
+                current_contract = callee.clone();
+            }
         }
         match entry {
             TraceEntry::ContractCall {
                 caller,
                 callee,
+                class_hash,
                 selector,
                 calldata,
                 visibility,
                 self_kind,
                 dispatcher_trait,
             } => {
+                let library_call = !class_hash.is_empty();
                 // FU-Column-Aware-Nav-Cairo: synthetic per-entry line
                 // counter — no source column to surface.  `None` keeps
                 // the wire-side column field absent on this step while
@@ -962,7 +1009,15 @@ pub fn write_starknet_trace(
                 // grouping.  Absent → preserve the legacy
                 // `<callee>::<selector>` form so existing fixtures
                 // keep their pinned function-table strings.
-                let name = if !dispatcher_trait.is_empty() {
+                let name = if library_call {
+                    // A library call has no callee contract: the trait
+                    // (or, without one, the class hash) names it.
+                    if dispatcher_trait.is_empty() {
+                        format!("{}::{}", class_hash, selector)
+                    } else {
+                        format!("{}::{}", dispatcher_trait, selector)
+                    }
+                } else if !dispatcher_trait.is_empty() {
                     format!("{}::{}::{}", dispatcher_trait, callee, selector)
                 } else if !visibility.is_empty() {
                     format!("{}::{}::{}", visibility, callee, selector)
@@ -977,7 +1032,13 @@ pub fn write_starknet_trace(
                 // scoped Variables, which surfaces them in the locals pane
                 // but not on CallRecord.args (audit (b)).
                 let _ = TraceWriter::arg(&mut *writer, "caller", str_value(caller, str_type_id));
-                let _ = TraceWriter::arg(&mut *writer, "callee", str_value(callee, str_type_id));
+                let (target, target_value) = if library_call {
+                    ("class_hash", class_hash)
+                } else {
+                    ("callee", callee)
+                };
+                let _ =
+                    TraceWriter::arg(&mut *writer, target, str_value(target_value, str_type_id));
                 let _ =
                     TraceWriter::arg(&mut *writer, "selector", str_value(selector, str_type_id));
                 for (idx, item) in calldata.iter().enumerate() {
@@ -1017,6 +1078,13 @@ pub fn write_starknet_trace(
                         &mut *writer,
                         "dispatcher_trait",
                         str_value(dispatcher_trait, str_type_id),
+                    );
+                }
+                if library_call {
+                    let _ = TraceWriter::arg(
+                        &mut *writer,
+                        "call_kind",
+                        str_value("LibraryCall", str_type_id),
                     );
                 }
 
@@ -2057,6 +2125,7 @@ mod tests {
                 visibility: String::new(),
                 self_kind: String::new(),
                 dispatcher_trait: String::new(),
+                class_hash: String::new(),
             },
             TraceEntry::StorageRead {
                 contract: "0x2".to_string(),
@@ -2121,6 +2190,7 @@ mod tests {
             visibility: String::new(),
             self_kind: String::new(),
             dispatcher_trait: String::new(),
+            class_hash: String::new(),
         }];
 
         let events = convert_snforge_trace(&entries);
@@ -2518,6 +2588,7 @@ mod tests {
             visibility: String::new(),
             self_kind: String::new(),
             dispatcher_trait: String::new(),
+            class_hash: String::new(),
         }];
 
         let events = convert_snforge_trace(&entries);
