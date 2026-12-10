@@ -2348,7 +2348,8 @@ fn test_panic_with_felt252_test_via_ct_print_full() {
 // --- loop_while_for_test.cairo --------------------------------------------
 
 /// Records `loop_while_for_test.cairo` and pins the **post-M11** per-
-/// iteration stepping behaviour for `while` loops: the recorder
+/// iteration stepping behaviour for `while`, guard-style `loop` and
+/// `for`-over-a-range loops: the recorder
 /// re-emits the loop's body lines once per executed iteration (and
 /// re-emits the header line on each condition check + once at the
 /// final exit).  Each recognised body assignment also surfaces a step
@@ -2386,7 +2387,15 @@ fn test_loop_while_for_test_via_ct_print_full() {
     // (trace-events.md, "Recorder Integration — Starting a Recording").
     assert_eq!(
         bare_fns,
-        vec!["<toplevel>", "main", "compute", "loop_three", "loop_double"]
+        vec![
+            "<toplevel>",
+            "main",
+            "compute",
+            "loop_three",
+            "loop_double",
+            "loop_break",
+            "for_sum"
+        ]
     );
 
     // ----- counts -----------------------------------------------------
@@ -2400,17 +2409,23 @@ fn test_loop_while_for_test_via_ct_print_full() {
     //                          (the closing `};` is consumed by the
     //                          simulator and does not surface)
     //   loop_double (2 iters): same shape with 2 iters → 11
-    //   compute:               5 lines, all let-bindings + tail
+    //   loop_break (4 iters):  fn header(1) + 2 lets(2) + 4 iters
+    //                          × (header + guard + 2 body) = 19 (the
+    //                          guard that breaks is not re-stepped)
+    //   for_sum (5 iters):     fn header(1) + 1 let(1) + 5 iters ×
+    //                          (header + 1 body) + 1 trailing header +
+    //                          1 tail line (`s`) = 14
+    //   compute:               7 lines, all let-bindings + tail
     //   main:                  2 lines (fn header + `compute()`)
     //   start():               implicit start step at line 1
     //
-    // Total: 14 + 11 + 5 + 2 + 1 = 33.
+    // Total: 14 + 11 + 19 + 14 + 7 + 2 + 1 = 68.
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(33), "steps; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(68), "steps; counts={counts}");
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(counts["calls"].as_u64(), Some(5), "calls; counts={counts}");
+    assert_eq!(counts["calls"].as_u64(), Some(7), "calls; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(0),
@@ -2418,14 +2433,11 @@ fn test_loop_while_for_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // Re-pinned after M-cairo column-aware emission landed: the events
-    // stream now includes value records as separate entries, so the
-    // shape is 33 steps + 4 call_entry + 4 call_exit + 11 value records
-    // = 52 events.
+    // 68 steps + 7 call_entry + 7 call_exit = 82 events.
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 43, "events.len()");
+    assert_eq!(events.len(), 82, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence + entry-key flush exit ----------------------
@@ -2440,6 +2452,8 @@ fn test_loop_while_for_test_via_ct_print_full() {
             "compute".to_string(),
             "loop_three".to_string(),
             "loop_double".to_string(),
+            "loop_break".to_string(),
+            "for_sum".to_string(),
         ]
     );
     // Strict LIFO flush order — `compute` (the innermost frame at
@@ -2455,6 +2469,8 @@ fn test_loop_while_for_test_via_ct_print_full() {
         vec![
             "loop_three".to_string(),
             "loop_double".to_string(),
+            "loop_break".to_string(),
+            "for_sum".to_string(),
             "compute".to_string(),
             "main".to_string(),
             "<toplevel>".to_string(),
@@ -2514,8 +2530,34 @@ fn test_loop_while_for_test_via_ct_print_full() {
             ("i".to_string(), 1),
             ("acc".to_string(), 20),
             ("i".to_string(), 2),
-            ("total".to_string(), 23),
-            ("return_value".to_string(), 23),
+            // loop_break: n steps by 5 for four passes.
+            ("c".to_string(), 20),
+            ("n".to_string(), 0),
+            ("i".to_string(), 0),
+            ("n".to_string(), 5),
+            ("i".to_string(), 1),
+            ("n".to_string(), 10),
+            ("i".to_string(), 2),
+            ("n".to_string(), 15),
+            ("i".to_string(), 3),
+            ("n".to_string(), 20),
+            ("i".to_string(), 4),
+            // for_sum: the loop variable on each header step, then the
+            // running sum.
+            ("d".to_string(), 10),
+            ("s".to_string(), 0),
+            ("i".to_string(), 0),
+            ("s".to_string(), 0),
+            ("i".to_string(), 1),
+            ("s".to_string(), 1),
+            ("i".to_string(), 2),
+            ("s".to_string(), 3),
+            ("i".to_string(), 3),
+            ("s".to_string(), 6),
+            ("i".to_string(), 4),
+            ("s".to_string(), 10),
+            ("total".to_string(), 53),
+            ("return_value".to_string(), 53),
         ]
     );
 }
@@ -7099,4 +7141,130 @@ fn test_syscalls_test_rejects_unparseable_return_values() {
             "a refused trace must leave no output: {out_dir:?}"
         );
     }
+}
+
+/// Each looping form in `loop_while_for_test.cairo` (`while`, `loop`
+/// with a `break` value, and `for` over a range) records one pass over
+/// its body lines per executed iteration, with the updated bindings on
+/// each pass, and each function returns the value its loop computed.
+///
+/// Per function, the pin is the exact sequence of (line, bindings set on
+/// that step).  A `while` / `for` loop re-checks its header after the last
+/// pass; the guard-style `loop` ends at its last body line (the guard
+/// that breaks is not stepped a final time).  A `for` loop shows its
+/// loop variable on each header step.
+#[test]
+fn test_loop_while_for_test_per_iteration_steps() {
+    let (doc, _) = record_and_dump_full(
+        "test_loop_while_for_test_per_iteration_steps",
+        "loop_while_for_test.cairo",
+    )
+    .expect("record loop_while_for_test.cairo");
+
+    type Step = (u64, Vec<(String, i64)>);
+    let mut per_fn: std::collections::BTreeMap<String, Vec<Step>> = Default::default();
+    let mut returns: Vec<(String, i64)> = Vec::new();
+    for ev in doc["events"].as_array().expect("events array") {
+        let function = ev["function"]
+            .as_str()
+            .unwrap_or_default()
+            .rsplit("::")
+            .next()
+            .expect("name")
+            .to_string();
+        match ev["kind"].as_str() {
+            Some("step") => {
+                let vars = ev["vars"]
+                    .as_array()
+                    .expect("vars")
+                    .iter()
+                    .map(|v| {
+                        (
+                            v["varname"].as_str().expect("varname").to_string(),
+                            v["value"]["i"]
+                                .as_i64()
+                                .unwrap_or_else(|| panic!("Int binding expected: {v}")),
+                        )
+                    })
+                    .collect();
+                per_fn
+                    .entry(function)
+                    .or_default()
+                    .push((ev["line"].as_u64().expect("line"), vars));
+            }
+            Some("call_exit") if function != "<toplevel>" => {
+                returns.push((
+                    function,
+                    ev["return_value"]["i"].as_i64().expect("Int return"),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    let v = |name: &str, i: i64| (name.to_string(), i);
+    let step = |line: u64, vars: Vec<(String, i64)>| (line, vars);
+    let mut loop_three = vec![
+        step(1, vec![]),
+        step(2, vec![v("acc", 0)]),
+        step(3, vec![v("i", 0)]),
+    ];
+    for k in 1..=3 {
+        loop_three.push(step(4, vec![]));
+        loop_three.push(step(5, vec![v("acc", k)]));
+        loop_three.push(step(6, vec![v("i", k)]));
+    }
+    loop_three.extend([step(4, vec![]), step(8, vec![])]);
+    assert_eq!(per_fn["loop_three"], loop_three, "while, 3 iterations");
+
+    let mut loop_double = vec![
+        step(11, vec![]),
+        step(12, vec![v("acc", 0)]),
+        step(13, vec![v("i", 0)]),
+    ];
+    for k in 1..=2 {
+        loop_double.push(step(14, vec![]));
+        loop_double.push(step(15, vec![v("acc", 10 * k)]));
+        loop_double.push(step(16, vec![v("i", k)]));
+    }
+    loop_double.extend([step(14, vec![]), step(18, vec![])]);
+    assert_eq!(per_fn["loop_double"], loop_double, "while, 2 iterations");
+
+    let mut loop_break = vec![
+        step(21, vec![]),
+        step(22, vec![v("n", 0)]),
+        step(23, vec![v("i", 0)]),
+    ];
+    for k in 1..=4 {
+        loop_break.push(step(24, vec![]));
+        loop_break.push(step(25, vec![]));
+        loop_break.push(step(26, vec![v("n", 5 * k)]));
+        loop_break.push(step(27, vec![v("i", k)]));
+    }
+    assert_eq!(
+        per_fn["loop_break"], loop_break,
+        "loop with break value, 4 iterations"
+    );
+
+    let mut for_sum = vec![step(31, vec![]), step(32, vec![v("s", 0)])];
+    let mut s = 0;
+    for i in 0..5 {
+        s += i;
+        for_sum.push(step(33, vec![v("i", i)]));
+        for_sum.push(step(34, vec![v("s", s)]));
+    }
+    for_sum.extend([step(33, vec![]), step(36, vec![])]);
+    assert_eq!(per_fn["for_sum"], for_sum, "for over 0..5, 5 iterations");
+
+    assert_eq!(
+        returns,
+        vec![
+            v("loop_three", 3),
+            v("loop_double", 20),
+            v("loop_break", 20),
+            v("for_sum", 10),
+            v("compute", 53),
+            v("main", 53),
+        ]
+    );
 }

@@ -1031,6 +1031,14 @@ impl CairoTracer {
         // can fall back to the static one-step-per-line walk.  This
         // keeps the per-fixture step counts stable for fixtures whose
         // bounds aren't recorder-known.
+        if let Some(fv) = &wl.for_var {
+            match eval_expr(&fv.start, env) {
+                Some(start) => {
+                    env.insert(fv.name.clone(), start);
+                }
+                None => return false,
+            }
+        }
         if eval_expr(&wl.condition, env).is_none() {
             return false;
         }
@@ -1053,6 +1061,14 @@ impl CairoTracer {
             );
             if cond == 0 {
                 break;
+            }
+            // A `for` loop binds its variable for this pass.
+            if let Some(fv) = &wl.for_var {
+                let value = ValueRecord::Int {
+                    i: env[&fv.name],
+                    type_id: felt_type_id,
+                };
+                TraceWriter::register_variable_with_full_value(&mut *self.writer, &fv.name, value);
             }
             // Body — one step per line + variable update for parsed
             // assignments.  We emit a step for *every* body line in
@@ -1084,6 +1100,10 @@ impl CairoTracer {
                         );
                     }
                 }
+            }
+            if let Some(fv) = &wl.for_var {
+                let next = env[&fv.name] + 1;
+                env.insert(fv.name.clone(), next);
             }
             iters += 1;
             if iters >= MAX_ITERS {
@@ -1427,11 +1447,22 @@ struct WhileLoop {
     closing_line: u32,
     condition: Expr,
     skip_trailing_header: bool,
+    /// `for <var> in <start>..<end>` loops only: the loop variable, set
+    /// to `<start>` before the first header check, shown on every header
+    /// step that enters the body, and advanced by one after each pass.
+    for_var: Option<ForVar>,
     /// Per-body-line parse: `Some(stmt)` if we recognised the
     /// assignment shape (`<name> = <expr>;`), `None` otherwise.  An
     /// unrecognised body line still emits a step but contributes no
     /// variable update for the simulator's env.
     body_statements: Vec<Option<Statement>>,
+}
+
+/// The loop variable of a `for <name> in <start>..<end>` loop.
+#[derive(Debug, Clone)]
+struct ForVar {
+    name: String,
+    start: Expr,
 }
 
 /// One recognised statement inside a `while` body — the simulator's
@@ -2791,6 +2822,7 @@ fn parse_while_loops(lines: &[&str], start: usize, end: usize) -> Vec<WhileLoop>
                 closing_line: (closing + 1) as u32,
                 condition,
                 skip_trailing_header: false,
+                for_var: None,
                 body_statements,
             });
             // Advance past the loop's closing brace.  The header's
@@ -2799,6 +2831,52 @@ fn parse_while_loops(lines: &[&str], start: usize, end: usize) -> Vec<WhileLoop>
             // brace depth is unchanged across the consumed range.
             k = closing + 1;
             continue;
+        }
+
+        // `for <name> in <start>..<end> {` (or `..=<end>`) over an integer
+        // range: simulated as a `while <name> < <end>` (`<=` for `..=`)
+        // whose variable starts at `<start>` and steps by one after each
+        // pass.  Bounds the expression parser does not handle leave the
+        // loop to the static walk.
+        if depth == 1 && trimmed.starts_with("for ") && trimmed.ends_with('{') {
+            if let Some((for_var, condition)) = parse_for_range_header(trimmed) {
+                let header_line = (k + 1) as u32;
+                let body_start = k + 1;
+                let mut local_depth: i32 = 1;
+                let mut closing_idx: Option<usize> = None;
+                for (j, raw_line) in lines.iter().enumerate().take(end + 1).skip(k + 1) {
+                    let lt = raw_line.trim();
+                    local_depth += lt.matches('{').count() as i32 - lt.matches('}').count() as i32;
+                    if local_depth == 0 {
+                        closing_idx = Some(j);
+                        break;
+                    }
+                }
+                if let Some(closing) = closing_idx {
+                    let body_statements = lines[body_start..closing]
+                        .iter()
+                        .map(|raw_line| {
+                            let lt = raw_line.trim();
+                            if lt.is_empty() {
+                                None
+                            } else {
+                                parse_assignment_statement(lt)
+                            }
+                        })
+                        .collect();
+                    out.push(WhileLoop {
+                        header_line,
+                        body_start_line: (body_start + 1) as u32,
+                        closing_line: (closing + 1) as u32,
+                        condition,
+                        skip_trailing_header: false,
+                        for_var: Some(for_var),
+                        body_statements,
+                    });
+                    k = closing + 1;
+                    continue;
+                }
+            }
         }
 
         // Also support idiomatic Cairo 1 `loop { if <stop_cond> { break; }; ... };`
@@ -2877,6 +2955,7 @@ fn parse_while_loops(lines: &[&str], start: usize, end: usize) -> Vec<WhileLoop>
                     closing_line: (closing + 1) as u32,
                     condition,
                     skip_trailing_header: true,
+                    for_var: None,
                     body_statements,
                 });
                 k = closing + 1;
@@ -2888,6 +2967,52 @@ fn parse_while_loops(lines: &[&str], start: usize, end: usize) -> Vec<WhileLoop>
         k += 1;
     }
     out
+}
+
+/// Parse a `for <name> in <start>..<end> {` / `for <name> in
+/// <start>..=<end> {` header into the loop variable and the continuation
+/// condition (`<name> < <end>` / `<name> <= <end>`).  Integer literal
+/// bounds may carry a type suffix (`5_u32`, `5u32`).
+fn parse_for_range_header(header: &str) -> Option<(ForVar, Expr)> {
+    let rest = header.strip_prefix("for ")?.strip_suffix('{')?.trim();
+    let (name, range) = rest.split_once(" in ")?;
+    let name = name.trim();
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let (start_text, end_text, inclusive) = match range.split_once("..=") {
+        Some((a, b)) => (a, b, true),
+        None => {
+            let (a, b) = range.split_once("..")?;
+            (a, b, false)
+        }
+    };
+    let bound = |text: &str| -> Option<Expr> {
+        let text = text.trim();
+        let digits = text.chars().take_while(|c| c.is_ascii_digit()).count();
+        if digits > 0 {
+            const SUFFIXES: [&str; 13] = [
+                "u8", "u16", "u32", "u64", "u128", "u256", "usize", "i8", "i16", "i32", "i64",
+                "i128", "felt252",
+            ];
+            let suffix = text[digits..].trim_start_matches('_');
+            if suffix.is_empty() || SUFFIXES.contains(&suffix) {
+                return text[..digits].parse().ok().map(Expr::Lit);
+            }
+        }
+        parse_expr(text)
+    };
+    let start = bound(start_text)?;
+    let end = bound(end_text)?;
+    let op = if inclusive { BinOp::Le } else { BinOp::Lt };
+    let condition = Expr::Bin(op, Box::new(Expr::Var(name.to_string())), Box::new(end));
+    Some((
+        ForVar {
+            name: name.to_string(),
+            start,
+        },
+        condition,
+    ))
 }
 
 /// Parse `<name> = <expr>;` where `<name>` is a bare identifier and
@@ -3956,6 +4081,57 @@ fn compute() -> (felt252, felt252, felt252, felt252, felt252) {
 "#;
         let vars = parse_return_expression(source);
         assert_eq!(vars, vec!["a", "b", "sum_val", "doubled", "final_result"]);
+    }
+
+    #[test]
+    fn test_parse_for_range_header() {
+        let env_with = |i: i64| {
+            let mut env = std::collections::HashMap::new();
+            env.insert("i".to_string(), i);
+            env
+        };
+        let (fv, cond) = parse_for_range_header("for i in 0..5_u32 {").expect("exclusive range");
+        assert_eq!(fv.name, "i");
+        assert_eq!(eval_expr(&fv.start, &env_with(0)), Some(0));
+        assert_eq!(eval_expr(&cond, &env_with(4)), Some(1));
+        assert_eq!(eval_expr(&cond, &env_with(5)), Some(0));
+
+        let (fv, cond) = parse_for_range_header("for i in 2..=3u8 {").expect("inclusive range");
+        assert_eq!(eval_expr(&fv.start, &env_with(0)), Some(2));
+        assert_eq!(eval_expr(&cond, &env_with(3)), Some(1));
+        assert_eq!(eval_expr(&cond, &env_with(4)), Some(0));
+
+        // Not a range over integers the simulator can evaluate.
+        assert!(parse_for_range_header("for x in items.span() {").is_none());
+        assert!(parse_for_range_header("for i in 0..5_banana {").is_none());
+        assert!(parse_for_range_header("for (a, b) in 0..5 {").is_none());
+    }
+
+    #[test]
+    fn test_parse_while_loops_for_range_loop() {
+        let source = "\
+fn f() -> u32 {
+    let mut s: u32 = 0;
+    for i in 0..5_u32 {
+        s = s + i;
+    };
+    s
+}";
+        let lines: Vec<&str> = source.lines().collect();
+        let loops = parse_while_loops(&lines, 0, lines.len() - 1);
+        assert_eq!(loops.len(), 1);
+        let wl = &loops[0];
+        assert_eq!(
+            (wl.header_line, wl.body_start_line, wl.closing_line),
+            (3, 4, 5)
+        );
+        assert!(!wl.skip_trailing_header);
+        assert_eq!(wl.for_var.as_ref().map(|f| f.name.as_str()), Some("i"));
+        assert_eq!(wl.body_statements.len(), 1);
+        assert_eq!(
+            wl.body_statements[0].as_ref().map(|s| s.target.as_str()),
+            Some("s")
+        );
     }
 
     #[test]
