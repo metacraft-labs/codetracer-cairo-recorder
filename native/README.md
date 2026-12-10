@@ -60,8 +60,8 @@ No change to Cairo Native or sierra-emu is needed.
   trace statement for statement and value for value.
 * **sierra-emu**: needs no instrumentation at all, `step()` already exposes what is
   needed, and no LLVM. Its cost is interpretation speed (see the benchmark).
-* **Native debug info**: every MLIR operation (and so the DWARF LLVM derives from
-  it) is located at `program.sierra:<line>`, where `line - (types + libfuncs + 3)`
+* **Native debug info**: every MLIR operation, and every row of the DWARF line
+  table LLVM derives from them, is located at `program.sierra:<line>`, where `line - (types + libfuncs + 3)`
   is the Sierra statement index. No Cairo file appears. So native code is mappable
   to Cairo source by composing that line with the compiler's statement map, with
   no fork; carrying Cairo locations in the DWARF itself would need a change to
@@ -88,10 +88,11 @@ No change to Cairo Native or sierra-emu is needed.
 * `test_sierra_emu_tracing`: the per-statement hook sees exactly sierra-emu's own
   trace; a loop program's recording (calls per iteration, lines per iteration,
   values); Cairo Native's trace and recording are identical to sierra-emu's.
-* `test_cairo_native_feasibility`: the compiled module's debug locations decode to
-  every executed statement, name no Cairo file, and compose with the compiler's map
-  to the program's lines; native state uses the Sierra variable ids the compiler
-  names; native state equals sierra-emu's.
+* `test_cairo_native_feasibility`: the compiled module's MLIR locations, and the
+  DWARF line table of its object code (read with LLVM's `llvm-dwarfdump`), decode
+  to Sierra statements (every statement has a DWARF row), name no Cairo file, and
+  compose with the compiler's map to the program's lines; native state uses the
+  Sierra variable ids the compiler names; native state equals sierra-emu's.
 
 ## Toolchain
 

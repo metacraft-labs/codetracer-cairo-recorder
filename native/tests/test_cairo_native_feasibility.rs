@@ -1,11 +1,11 @@
 //! Does Cairo Native keep enough debug information for source-level tracing?
 //!
-//! What it keeps, checked here on the compiled MLIR module: every operation's
-//! location is `program.sierra:<line>`, where `<line>` is the statement's line
-//! in the Sierra program text. That is a bijection with Sierra statement
-//! indices, and the compiler's debug info maps those to Cairo spans, so native
-//! code (and its DWARF, which LLVM derives from these locations) is mappable to
-//! Cairo source without changing Cairo Native.
+//! What it keeps, checked here on the compiled MLIR module and on the DWARF
+//! line table of the object code LLVM emits from it: every location is
+//! `program.sierra:<line>`, where `<line> - (types + libfuncs + 3)` is the
+//! Sierra statement index. The compiler's debug info maps statement indices to
+//! Cairo spans, so native code is mappable to Cairo source without changing
+//! Cairo Native.
 //!
 //! What it does not keep: no Cairo file appears in those locations. Cairo
 //! locations in the DWARF itself would need a change to Cairo Native.
@@ -49,6 +49,53 @@ fn mlir_file_locations(mlir: &str) -> Vec<(String, usize)> {
 /// `program.sierra` drifts from these lines; the index decoding does not.)
 fn first_statement_line(program: &Program) -> usize {
     (program.type_declarations.len() + 1) + (program.libfunc_declarations.len() + 1) + 1
+}
+
+/// `(file, line)` of every row of an object file's DWARF line table, read with
+/// the llvm-dwarfdump of the LLVM that Cairo Native was built against.
+fn dwarf_line_rows(object: &[u8]) -> Vec<(String, usize)> {
+    let prefix = std::env::var("MLIR_SYS_190_PREFIX").expect("MLIR_SYS_190_PREFIX is set");
+    let dwarfdump = std::path::Path::new(&prefix).join("bin/llvm-dwarfdump");
+    assert!(dwarfdump.exists(), "{} is required", dwarfdump.display());
+    let dir = tempfile::tempdir().unwrap();
+    let obj = dir.path().join("program.o");
+    std::fs::write(&obj, object).unwrap();
+    let out = std::process::Command::new(&dwarfdump)
+        .arg("--debug-line")
+        .arg(&obj)
+        .output()
+        .expect("run llvm-dwarfdump");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+
+    // Each line table lists its files (`name: "<file>"`, indexed from 0 in
+    // DWARF 5, from 1 before), then its rows: address, line, column, file, ...
+    let mut rows = Vec::new();
+    let mut files: Vec<String> = Vec::new();
+    let mut first_file_index = 1;
+    for l in text.lines() {
+        let t = l.trim();
+        if t.starts_with("debug_line[") {
+            files.clear();
+        } else if let Some(v) = t.strip_prefix("version: ") {
+            first_file_index = if v.trim() == "5" { 0 } else { 1 };
+        } else if let Some(name) = t.strip_prefix("name: \"") {
+            files.push(name.trim_end_matches('"').to_string());
+        } else if t.starts_with("0x") {
+            let cols: Vec<&str> = t.split_whitespace().collect();
+            let line: usize = cols[1].parse().expect("row line");
+            let file: usize = cols[3].parse().expect("row file");
+            let name = files
+                .get(file - first_file_index)
+                .unwrap_or_else(|| panic!("row names file {file}, table has {files:?}"));
+            rows.push((name.clone(), line));
+        }
+    }
+    rows
 }
 
 #[test]
@@ -175,7 +222,42 @@ fn test_cairo_native_feasibility() {
         );
     }
 
-    // --- 4. The native state is the reference interpreter's, exactly -------
+    // --- 4. The same holds for the DWARF of native object code -------------
+    // The module compiled without optimisation, its line table read by LLVM's
+    // own llvm-dwarfdump: one file, `program.sierra`, and every line a Sierra
+    // statement's, which composes with the compiler's map to the same Cairo
+    // lines as above.
+    let object = native.object_file.as_ref().expect("object kept");
+    let rows = dwarf_line_rows(object);
+    let dwarf_files: BTreeSet<String> = rows.iter().map(|r| r.0.clone()).collect();
+    assert_eq!(dwarf_files, BTreeSet::from(["program.sierra".to_string()]));
+    let mut dwarf_statements = BTreeSet::new();
+    let mut dwarf_user_lines = BTreeSet::new();
+    for (_, line) in &rows {
+        if *line == 0 {
+            continue; // LLVM's "no source line" row
+        }
+        let idx = line
+            .checked_sub(start)
+            .filter(|i| *i < program.statements.len())
+            .unwrap_or_else(|| panic!("DWARF line {line} is not a Sierra statement's"));
+        dwarf_statements.insert(idx);
+        if let Some(loc) = compiled.source_map.user_location(idx, &compiled.user_file) {
+            dwarf_user_lines.insert(loc.span.start.line + 1);
+        }
+    }
+    // Unoptimised, every statement of the program keeps a row.
+    assert_eq!(
+        dwarf_statements,
+        (0..program.statements.len()).collect::<BTreeSet<_>>(),
+        "Sierra statements with a DWARF row"
+    );
+    assert_eq!(
+        dwarf_user_lines, user_lines,
+        "Cairo lines reachable through the DWARF"
+    );
+
+    // --- 5. The native state is the reference interpreter's, exactly -------
     let emu = run_sierra_emu(&Arc::new(program.clone()), &entry);
     assert_eq!(native.trace, emu);
 }

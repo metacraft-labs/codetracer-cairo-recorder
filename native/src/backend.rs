@@ -62,14 +62,24 @@ pub struct NativeRun {
     pub trace: ProgramTrace,
     pub timings: NativeTimings,
     /// The compiled MLIR module printed with its debug locations, when asked
-    /// for (`keep_mlir`).
+    /// for (`keep_debug_info`).
     pub mlir_with_locations: Option<String>,
+    /// The module compiled to an object file without optimisation, with the
+    /// DWARF LLVM derives from those locations, when asked for
+    /// (`keep_debug_info`).
+    pub object_file: Option<Vec<u8>>,
 }
 
 static NEXT_TRACE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Compile `program` with Cairo Native and run `entry` with the trace dump on.
-pub fn run_native(program: &Program, entry: &FunctionId, keep_mlir: bool) -> Result<NativeRun> {
+/// With `keep_debug_info`, also keep the module's printed MLIR locations and
+/// an object file of it (for inspecting what debug info native code carries).
+pub fn run_native(
+    program: &Program,
+    entry: &FunctionId,
+    keep_debug_info: bool,
+) -> Result<NativeRun> {
     let registry = ProgramRegistry::new(program).map_err(|e| eyre!("registry: {e}"))?;
 
     let t0 = Instant::now();
@@ -79,16 +89,17 @@ pub fn run_native(program: &Program, entry: &FunctionId, keep_mlir: bool) -> Res
         .map_err(|e| eyre!("cairo-native compile: {e}"))?;
     let compile = t0.elapsed();
 
-    let mlir_with_locations = if keep_mlir {
-        Some(
-            module
-                .module()
-                .as_operation()
-                .to_string_with_flags(OperationPrintingFlags::new().enable_debug_info(true, false))
-                .map_err(|e| eyre!("printing MLIR: {e}"))?,
-        )
+    let (mlir_with_locations, object_file) = if keep_debug_info {
+        let mlir = module
+            .module()
+            .as_operation()
+            .to_string_with_flags(OperationPrintingFlags::new().enable_debug_info(true, false))
+            .map_err(|e| eyre!("printing MLIR: {e}"))?;
+        let object = cairo_native::module_to_object(module.module(), OptLevel::None, None)
+            .map_err(|e| eyre!("cairo-native object emission: {e}"))?;
+        (Some(mlir), Some(object))
     } else {
-        None
+        (None, None)
     };
 
     let t1 = Instant::now();
@@ -129,6 +140,7 @@ pub fn run_native(program: &Program, entry: &FunctionId, keep_mlir: bool) -> Res
             execute,
         },
         mlir_with_locations,
+        object_file,
     })
 }
 
