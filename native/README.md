@@ -77,6 +77,46 @@ No change to Cairo Native or sierra-emu is needed.
 * **Names**: Sierra function names carry the crate and the file module
   (`flow_test::flow_test::main` for a single-file crate).
 
+## Benchmark: tracing cost against the CASM path
+
+`cargo run --release -- bench <file> -o <scratch> --repetitions 5` (`just
+native-bench`) runs one program on all three backends, five times, and reports the
+median of each phase (see `src/bench.rs` for what each phase covers; the CASM
+phase is cairo-lang-runner's `SierraCasmRunner` running in cairo-vm with its
+profiler mapping every CASM step to its Sierra statement).
+
+Measured on a 4-vCPU Intel Xeon @ 2.10 GHz VM (Linux 6.18, 15 GB RAM, rustc 1.97,
+LLVM 19.1.7), release build, otherwise idle:
+
+| `test-programs/fib_loops.cairo` (183,323 Sierra statements, 148,507 CASM steps) | median ms |
+| --- | ---: |
+| CASM: compile Sierra→CASM | 1.1 |
+| CASM: execute + trace + map to statements | 37 |
+| Native: compile Sierra→MLIR | 62 |
+| Native: JIT | 888 |
+| Native: execute with trace dump | 190 (250 in an earlier run) |
+| sierra-emu: execute + trace | 261 |
+| CTFS conversion (either backend) | 203 |
+
+Relative to CASM, CTFS conversion left out: Native executes and traces in
+5.1-6.5x the CASM time (30x with its compilation), sierra-emu in 7.1x (6.9x
+with compilation). On `flow_test.cairo` (29 statements) execution is under a
+millisecond everywhere and Native's 128 ms of compilation is the whole cost.
+
+What the figures say:
+
+* With the trace dump on, native code is no faster than CASM: every statement
+  calls back into the runtime, which takes a lock and decodes every live variable.
+  The dump is a debugging feature, and costs like one.
+* Native compilation (mostly LLVM's JIT) dominates any short run; it would only
+  amortise over many runs of one compiled program, which a recording does not do.
+* sierra-emu traces at about native-with-trace-dump speed with no compilation and
+  no LLVM, so for recording it is the cheaper backend; Native matters only when the
+  recording must come from the code the sequencer runs.
+* The conversion's flat ~200 ms is the trace writer's, not the backends': its
+  live-page heartbeat thread sleeps in 200 ms ticks and closing the writer waits
+  for it.
+
 ## Tests
 
 `cargo test --locked` (needs LLVM/MLIR 19, `../corelib`, and `ct-print` in the
@@ -93,6 +133,8 @@ No change to Cairo Native or sierra-emu is needed.
   to Sierra statements (every statement has a DWARF row), name no Cairo file, and
   compose with the compiler's map to the program's lines; native state uses the
   Sierra variable ids the compiler names; native state equals sierra-emu's.
+* `recording_twice_into_one_directory_rewrites_the_container`: re-recording a
+  program into a directory that holds its recording finds the rewritten container.
 
 ## Toolchain
 
