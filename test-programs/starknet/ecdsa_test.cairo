@@ -12,7 +12,10 @@
 // test pipes the canonical `ecdsa_test_trace.json` snforge fixture
 // through `starknet::write_starknet_trace`, which surfaces the
 // syscall as a `<contract>::check_ecdsa_signature` Call/Return
-// pair with the boolean result decoded as `ValueRecord::Bool`.
+// pair whose args are the four felts it was called with and whose
+// boolean result is decoded as `ValueRecord::Bool`.  The trace uses
+// the signature from the Cairo corelib's ECDSA test: valid for its
+// message hash, invalid for that hash plus one.
 // The Cairo source lives alongside the JSON to document the
 // contract that produced the trace.
 

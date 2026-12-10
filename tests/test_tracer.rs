@@ -6797,3 +6797,115 @@ fn test_panic_with_felt252_test_io_event_with_real_locals() {
         );
     }
 }
+
+/// `check_ecdsa_signature(message_hash, public_key, signature_r,
+/// signature_s)` surfaces as a Call/Return pair whose four felt252
+/// arguments are visible on the call, by name and in signature order,
+/// and whose result is a `ValueRecord::Bool`.  The fixture uses the
+/// signature from the Cairo corelib's own ECDSA test: valid for its
+/// message hash, invalid for that hash plus one.
+#[test]
+fn test_ecdsa_test_signature_verify_recorded() {
+    let ct_print = require_ct_print("test_ecdsa_test_signature_verify_recorded");
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp_dir.path().join("traces");
+
+    let trace_path = starknet_test_dir().join("ecdsa_test_trace.json");
+    let entries = codetracer_cairo_recorder::starknet::parse_snforge_trace(&trace_path)
+        .expect("parse ecdsa snforge trace");
+    codetracer_cairo_recorder::starknet::write_starknet_trace(&trace_path, &entries, &out_dir)
+        .expect("write_starknet_trace should succeed");
+    let ct_files = ct_files_in(&out_dir);
+    assert_eq!(
+        ct_files.len(),
+        1,
+        "expected one .ct container in {out_dir:?}"
+    );
+    let output = Command::new(&ct_print)
+        .args(["--full", "--strip-paths"])
+        .arg(&ct_files[0])
+        .output()
+        .expect("failed to run ct-print --full");
+    assert!(
+        output.status.success(),
+        "ct-print --full should succeed; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("ct-print --full JSON");
+    let types: Vec<&str> = doc["types"]
+        .as_array()
+        .expect("types array")
+        .iter()
+        .map(|v| v.as_str().expect("type name"))
+        .collect();
+
+    // (function, [(arg name, arg type, arg value)], (return kind, return type, b))
+    type Arg = (String, String, String);
+    let mut calls: Vec<(String, Vec<Arg>, (String, String, bool))> = Vec::new();
+    let events = doc["events"].as_array().expect("events array");
+    for entry in events.iter().filter(|e| e["kind"] == "call_entry") {
+        if entry["function"] == "<toplevel>" {
+            continue;
+        }
+        let args: Vec<Arg> = entry["args"]
+            .as_array()
+            .expect("call_entry.args array")
+            .iter()
+            .map(|a| {
+                let v = &a["value"];
+                assert_eq!(v["kind"].as_str(), Some("String"), "felt arg: {a}");
+                (
+                    a["varname"].as_str().expect("varname").to_string(),
+                    types[v["type_id"].as_u64().expect("type_id") as usize].to_string(),
+                    v["text"].as_str().expect("text").to_string(),
+                )
+            })
+            .collect();
+        let exit = events
+            .iter()
+            .find(|e| e["kind"] == "call_exit" && e["call_key"] == entry["call_key"])
+            .expect("matching call_exit");
+        let ret = &exit["return_value"];
+        calls.push((
+            entry["function"].as_str().expect("function").to_string(),
+            args,
+            (
+                ret["kind"].as_str().expect("return kind").to_string(),
+                types[ret["type_id"].as_u64().expect("return type_id") as usize].to_string(),
+                ret["b"].as_bool().expect("return b"),
+            ),
+        ));
+    }
+
+    let felt =
+        |name: &str, value: &str| (name.to_string(), "felt252".to_string(), value.to_string());
+    let public_key = "0x7b7454acbe7845da996377f85eb0892044d75ae95d04d3325a391951f35d2ec";
+    let signature_r = "0xbe96d72eb4f94078192c2e84d5230cde2a70f4b45c8797e2c907acff5060bb";
+    let signature_s = "0x677ae6bba6daf00d2631fab14c8acf24be6579f9d9e98f67aa7f2770e57a1f5";
+    let call = |message_hash: &str, valid: bool| {
+        (
+            "0xec5a::check_ecdsa_signature".to_string(),
+            vec![
+                felt("message_hash", message_hash),
+                felt("public_key", public_key),
+                felt("signature_r", signature_r),
+                felt("signature_s", signature_s),
+            ],
+            ("Bool".to_string(), "bool".to_string(), valid),
+        )
+    };
+    assert_eq!(
+        calls,
+        vec![
+            call(
+                "0x503f4bea29baee10b22a7f10bdc82dda071c977c1f25b8f3973d34e6b03b2c",
+                true
+            ),
+            call(
+                "0x503f4bea29baee10b22a7f10bdc82dda071c977c1f25b8f3973d34e6b03b2d",
+                false
+            ),
+        ]
+    );
+}

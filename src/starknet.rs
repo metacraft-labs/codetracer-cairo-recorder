@@ -115,11 +115,17 @@ pub enum TraceEntry {
     /// Unrecognised `return_kind` values fall back to a string-typed
     /// `ValueRecord::String` so the trace stays self-describing without
     /// pretending to know the value's shape.
+    ///
+    /// `args` (optional) lists the syscall's arguments in call order, each
+    /// a named felt; they surface as the frame's call args, typed
+    /// `felt252`.  Absent → the frame has no args.
     #[serde(rename = "syscall")]
     Syscall {
         name: String,
         return_kind: String,
         return_value: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<SyscallArg>,
     },
 
     /// A message the contract sent to L1 with
@@ -162,6 +168,14 @@ pub fn eth_address_20_bytes(text: &str) -> Result<String> {
         ));
     }
     Ok(format!("0x{:0>40}", significant.to_ascii_lowercase()))
+}
+
+/// One named argument of a [`TraceEntry::Syscall`]: the parameter name
+/// and the felt passed for it (a decimal or `0x` hex string).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyscallArg {
+    pub name: String,
+    pub value: String,
 }
 
 /// Top-level structure of an snforge trace file produced by
@@ -343,6 +357,7 @@ pub fn convert_snforge_trace(entries: &[TraceEntry]) -> Vec<TraceEvent> {
                 name,
                 return_kind,
                 return_value,
+                args,
             } => {
                 // Mirror the contract_call / storage_* shape: emit a
                 // Step + Call + Variable(return) + Return triple.  The
@@ -352,6 +367,12 @@ pub fn convert_snforge_trace(entries: &[TraceEntry]) -> Vec<TraceEvent> {
                 // contract address it was invoked from.
                 events.push(TraceEvent::Step { line });
                 events.push(TraceEvent::Call { name: name.clone() });
+                for arg in args {
+                    events.push(TraceEvent::Variable {
+                        name: arg.name.clone(),
+                        value: arg.value.clone(),
+                    });
+                }
                 events.push(TraceEvent::Variable {
                     name: "return_kind".to_string(),
                     value: return_kind.clone(),
@@ -662,6 +683,7 @@ pub fn write_starknet_trace(
                 name,
                 return_kind,
                 return_value,
+                args,
             } => {
                 // M10 round-3: each syscall surfaces as a Call/Return
                 // pair named `<contract>::<syscall_name>` (the
@@ -707,6 +729,15 @@ pub fn write_starknet_trace(
                 };
                 let fn_id =
                     TraceWriter::ensure_function_id(&mut *writer, &qualified, trace_path, Line(1));
+                // The syscall's arguments, when the trace names them, as
+                // felt252 call args (the shape contract_call calldata uses).
+                for arg in args {
+                    let _ = TraceWriter::arg(
+                        &mut *writer,
+                        &arg.name,
+                        str_value(&arg.value, str_type_id),
+                    );
+                }
                 TraceWriter::register_call(&mut *writer, fn_id, vec![]);
                 let return_record = match return_kind.as_str() {
                     "address" => {
