@@ -6345,3 +6345,282 @@ fn test_cairo_test_attribute_test_via_ct_print_full() {
     assert_eq!(exit_returns[4].0, "<toplevel>");
     assert_eq!(exit_returns[4].1["kind"].as_str(), Some("Void"));
 }
+
+// ===========================================================================
+// StarkNet messages to L1 (`send_message_to_l1_syscall`).
+// ===========================================================================
+
+// --- l1_messaging_test (snforge-converter path) ---------------------------
+
+/// Records the l1_messaging_test snforge-style JSON fixture through
+/// `starknet::write_starknet_trace` and pins how a StarkNet message to L1
+/// surfaces:
+///
+/// * each `l1_message` entry opens a Call/Return frame named
+///   `<from_address>::send_message_to_l1_syscall` whose args are the
+///   destination (`to_address`, `ValueRecord::Raw` of type `EthAddress`
+///   in its 20-byte form: `0x` plus 40 lowercase hex digits, left-padded
+///   with zeros) and the payload (`ValueRecord::Sequence` of `felt252`
+///   with `is_slice: true`, since the syscall takes a `Span<felt252>`);
+/// * each message also surfaces as one `EvmEvent` io_event (the
+///   blockchain-host event kind) whose text starts with the
+///   `L1Message:<from_address>` tag and carries the 20-byte destination
+///   and the felt payload in source order.  The event's metadata is the
+///   same `L1Message:<from_address>` tag, so a reader can select the
+///   messages by tag without parsing the text.
+///
+/// The matching Cairo source lives at
+/// `test-programs/starknet/l1_messaging_test.cairo` for documentation; it
+/// is not compiled by the recorder (no `fn main`, and the
+/// `#[starknet::contract]` dispatcher needs a separate runtime).
+#[test]
+fn test_l1_messaging_test_message_io_event_recorded() {
+    let ct_print = require_ct_print("test_l1_messaging_test_message_io_event_recorded");
+
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp_dir.path().join("traces");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let trace_path = starknet_test_dir().join("l1_messaging_test_trace.json");
+    let entries = codetracer_cairo_recorder::starknet::parse_snforge_trace(&trace_path)
+        .expect("parse l1_messaging_test snforge trace");
+
+    // withdraw call, its message, ping call, its message.
+    assert_eq!(entries.len(), 4, "expected 4 entries; got {entries:?}");
+
+    codetracer_cairo_recorder::starknet::write_starknet_trace(&trace_path, &entries, &out_dir)
+        .expect("write_starknet_trace should succeed");
+
+    let ct_files = ct_files_in(&out_dir);
+    assert_eq!(
+        ct_files.len(),
+        1,
+        "expected one .ct container in {out_dir:?}"
+    );
+
+    let output = Command::new(&ct_print)
+        .args(["--full", "--strip-paths"])
+        .arg(&ct_files[0])
+        .output()
+        .expect("failed to run ct-print --full");
+    assert!(
+        output.status.success(),
+        "ct-print --full should succeed; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("ct-print --full JSON");
+
+    // ----- Function table --------------------------------------------
+    // `<toplevel>` heads the table (the call tree's root, which `start`
+    // registers first); the two contract calls keep the legacy
+    // `<callee>::<selector>` names; the syscall frame is registered once
+    // and reused by both messages.
+    let functions: Vec<&str> = doc["functions"]
+        .as_array()
+        .expect("functions array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(
+        functions,
+        vec![
+            "<toplevel>",
+            "0xfeed::withdraw",
+            "0xfeed::send_message_to_l1_syscall",
+            "0xfeed::ping",
+        ]
+    );
+
+    // ----- Type table ------------------------------------------------
+    // felt252 (the snforge string carrier), EthAddress (the 20-byte raw
+    // destination) and Span<felt252> (the payload).
+    let types: Vec<&str> = doc["types"]
+        .as_array()
+        .expect("types array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(types, vec!["felt252", "EthAddress", "Span<felt252>"]);
+
+    // ----- counts ----------------------------------------------------
+    // 4 entries → 4 steps + 4 calls, plus `<toplevel>`'s call and the
+    // implicit `start()` step; one io_event per message.
+    let counts = &doc["counts"];
+    assert_eq!(counts["calls"].as_u64(), Some(5), "calls; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(5), "steps; counts={counts}");
+    assert_eq!(
+        counts["io_events"].as_u64(),
+        Some(2),
+        "io_events; counts={counts}"
+    );
+    let events = doc["events"].as_array().expect("events array");
+    // 5 steps + 5 call_entry + 5 call_exit + 2 io = 17.
+    assert_eq!(events.len(), 17, "events.len()");
+
+    // ----- io_events: the tagged L1Message records --------------------
+    let io_events: Vec<&serde_json::Value> = events.iter().filter(|e| e["kind"] == "io").collect();
+    let io: Vec<(&str, &str, &str)> = io_events
+        .iter()
+        .map(|e| {
+            (
+                e["io_kind"].as_str().expect("io_kind str"),
+                e["metadata"].as_str().expect("io.metadata str"),
+                e["text"].as_str().expect("io.text str"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        io,
+        vec![
+            (
+                "EvmEvent",
+                "L1Message:0xfeed",
+                "L1Message:0xfeed to=0xae0ee0a63a2ce6baeeffe56e7714fb4efe48d419 \
+                 payload=[0x0, 0x5, 1000]"
+            ),
+            (
+                "EvmEvent",
+                "L1Message:0xfeed",
+                "L1Message:0xfeed to=0x0000000000000000000000000000000000001234 \
+                 payload=[0x2a]"
+            ),
+        ]
+    );
+
+    // Each io_event belongs to the step of the entry that sent it: the
+    // messages are entries 2 and 4, so they sit on lines 2 and 4.
+    let step_lines: std::collections::HashMap<u64, u64> = events
+        .iter()
+        .filter(|e| e["kind"] == "step")
+        .map(|e| {
+            (
+                e["step_index"].as_u64().expect("step_index"),
+                e["line"].as_u64().expect("line"),
+            )
+        })
+        .collect();
+    let io_lines: Vec<u64> = io_events
+        .iter()
+        .map(|e| step_lines[&e["step_id"].as_u64().expect("io.step_id")])
+        .collect();
+    assert_eq!(io_lines, vec![2, 4]);
+
+    // ----- The syscall frames carry the destination and the payload ---
+    let syscall_entries: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|e| {
+            e["kind"] == "call_entry" && e["function"] == "0xfeed::send_message_to_l1_syscall"
+        })
+        .collect();
+    assert_eq!(syscall_entries.len(), 2, "one syscall frame per message");
+
+    let decode = |call: &serde_json::Value| -> (String, String, String, Vec<String>, bool) {
+        let args = call["args"].as_array().expect("call_entry.args array");
+        let names: Vec<&str> = args
+            .iter()
+            .map(|a| a["varname"].as_str().expect("varname str"))
+            .collect();
+        assert_eq!(names, vec!["to_address", "payload"], "syscall args");
+        let to = &args[0]["value"];
+        let payload = &args[1]["value"];
+        assert_eq!(
+            payload["kind"].as_str(),
+            Some("Sequence"),
+            "payload: {payload}"
+        );
+        let elements: Vec<String> = payload["elements"]
+            .as_array()
+            .expect("payload.elements")
+            .iter()
+            .map(|el| {
+                assert_eq!(el["kind"].as_str(), Some("String"), "payload element: {el}");
+                el["text"].as_str().expect("element text").to_string()
+            })
+            .collect();
+        (
+            to["kind"].as_str().expect("to.kind").to_string(),
+            to["r"].as_str().expect("to.r").to_string(),
+            doc["types"][to["type_id"].as_u64().expect("to.type_id") as usize]
+                .as_str()
+                .expect("to type name")
+                .to_string(),
+            elements,
+            payload["is_slice"].as_bool().expect("payload.is_slice"),
+        )
+    };
+    assert_eq!(
+        decode(syscall_entries[0]),
+        (
+            "Raw".to_string(),
+            "0xae0ee0a63a2ce6baeeffe56e7714fb4efe48d419".to_string(),
+            "EthAddress".to_string(),
+            vec!["0x0".to_string(), "0x5".to_string(), "1000".to_string()],
+            true,
+        )
+    );
+    assert_eq!(
+        decode(syscall_entries[1]),
+        (
+            "Raw".to_string(),
+            "0x0000000000000000000000000000000000001234".to_string(),
+            "EthAddress".to_string(),
+            vec!["0x2a".to_string()],
+            true,
+        )
+    );
+
+    // The syscall returns nothing the trace records.
+    let syscall_exits: Vec<&str> = events
+        .iter()
+        .filter(|e| {
+            e["kind"] == "call_exit" && e["function"] == "0xfeed::send_message_to_l1_syscall"
+        })
+        .map(|e| e["return_value"]["kind"].as_str().expect("return kind"))
+        .collect();
+    assert_eq!(syscall_exits, vec!["Void", "Void"]);
+}
+
+/// A StarkNet message to L1 goes to an Ethereum address, which is 20
+/// bytes.  A destination that does not fit in 20 bytes (or is not hex)
+/// cannot be one, so the recorder refuses the trace instead of writing a
+/// truncated or made-up address.
+#[test]
+fn test_l1_messaging_test_rejects_destination_wider_than_20_bytes() {
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    for bad in [
+        // 21 bytes: one hex digit pair too many.
+        "0x01ae0ee0a63a2ce6baeeffe56e7714fb4efe48d419",
+        // Not hex.
+        "0xnot-an-address",
+        // Empty.
+        "0x",
+    ] {
+        let out_dir = tmp_dir.path().join(format!("traces-{}", bad.len()));
+        let trace_path = tmp_dir.path().join("trace.json");
+        let json = serde_json::json!({
+            "contract_address": "0xfeed",
+            "entries": [{
+                "type": "l1_message",
+                "from_address": "0xfeed",
+                "to_address": bad,
+                "payload": ["0x1"],
+            }],
+        });
+        std::fs::write(&trace_path, json.to_string()).unwrap();
+        let entries = codetracer_cairo_recorder::starknet::parse_snforge_trace(&trace_path)
+            .expect("an l1_message entry parses");
+        let err = codetracer_cairo_recorder::starknet::write_starknet_trace(
+            &trace_path,
+            &entries,
+            &out_dir,
+        )
+        .expect_err("a destination that is not a 20-byte address must be refused");
+        let msg = format!("{err:#}");
+        assert_eq!(
+            msg,
+            format!("l1_message to_address {bad:?} is not a 20-byte Ethereum address"),
+            "error for {bad}"
+        );
+    }
+}

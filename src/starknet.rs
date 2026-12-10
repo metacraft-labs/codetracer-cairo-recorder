@@ -121,6 +121,47 @@ pub enum TraceEntry {
         return_kind: String,
         return_value: String,
     },
+
+    /// A message the contract sent to L1 with
+    /// `send_message_to_l1_syscall`.  The fields are those of a StarkNet
+    /// message to L1: the sending contract, the L1 (Ethereum) destination
+    /// and the felt payload, each felt as a decimal or `0x` hex string.
+    ///
+    /// The writer surfaces it twice: as a Call/Return frame named
+    /// `<from_address>::send_message_to_l1_syscall` whose args are the
+    /// destination (`ValueRecord::Raw` of type `EthAddress`, in its
+    /// 20-byte form) and the payload (`ValueRecord::Sequence` of
+    /// `felt252`, a `Span`), and as one `EventLogKind::EvmEvent` io_event
+    /// tagged `L1Message:<from_address>` (its metadata, and the start of
+    /// its text).  A
+    /// destination that is not a 20-byte hex address fails the write.
+    #[serde(rename = "l1_message")]
+    L1Message {
+        from_address: String,
+        to_address: String,
+        payload: Vec<String>,
+    },
+}
+
+/// Normalise an L1 (Ethereum) address to its 20-byte form: `0x` followed
+/// by 40 lowercase hex digits, left-padded with zeros.
+///
+/// The input is a `0x`-prefixed (or bare) hex string as the trace JSON
+/// carries it; leading zeros are allowed as long as the value fits in 20
+/// bytes.  Anything else (no digits, a non-hex digit, a value wider than
+/// 160 bits) is not an Ethereum address and is refused.
+pub fn eth_address_20_bytes(text: &str) -> Result<String> {
+    let bare = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    let significant = bare.trim_start_matches('0');
+    if bare.is_empty() || !bare.chars().all(|c| c.is_ascii_hexdigit()) || significant.len() > 40 {
+        return Err(eyre!(
+            "l1_message to_address {text:?} is not a 20-byte Ethereum address"
+        ));
+    }
+    Ok(format!("0x{:0>40}", significant.to_ascii_lowercase()))
 }
 
 /// Top-level structure of an snforge trace file produced by
@@ -321,6 +362,25 @@ pub fn convert_snforge_trace(entries: &[TraceEntry]) -> Vec<TraceEvent> {
                 });
                 events.push(TraceEvent::Return);
             }
+            TraceEntry::L1Message {
+                from_address,
+                to_address,
+                payload,
+            } => {
+                events.push(TraceEvent::Step { line });
+                events.push(TraceEvent::Call {
+                    name: format!("{}::send_message_to_l1_syscall", from_address),
+                });
+                events.push(TraceEvent::Variable {
+                    name: "to_address".to_string(),
+                    value: to_address.clone(),
+                });
+                events.push(TraceEvent::Variable {
+                    name: "payload".to_string(),
+                    value: format!("[{}]", payload.join(", ")),
+                });
+                events.push(TraceEvent::Return);
+            }
         }
     }
 
@@ -345,6 +405,15 @@ pub fn write_starknet_trace(
     entries: &[TraceEntry],
     out_dir: &Path,
 ) -> Result<()> {
+    // Refuse a trace whose L1 messages do not go to an Ethereum address
+    // before any output is created, so a bad trace leaves no partial
+    // recording behind.
+    for entry in entries {
+        if let TraceEntry::L1Message { to_address, .. } = entry {
+            eth_address_20_bytes(to_address)?;
+        }
+    }
+
     let program_str = trace_path.to_string_lossy();
     // CTFS-only.  Pre-2026-05-08 this function took a format parameter
     // and the CLI exposed `--format ctfs|binary|json`.  The convention
@@ -725,6 +794,63 @@ pub fn write_starknet_trace(
                     keys.join(", "),
                     data.join(", "),
                 );
+                TraceWriter::register_special_event(
+                    &mut *writer,
+                    EventLogKind::EvmEvent,
+                    &metadata,
+                    &content,
+                );
+            }
+            TraceEntry::L1Message {
+                from_address,
+                to_address,
+                payload,
+            } => {
+                // Synthetic per-entry line, no source column (see the
+                // contract_call arm).
+                TraceWriter::register_step_with_column(
+                    &mut *writer,
+                    trace_path,
+                    Line(line as i64),
+                    None,
+                );
+                let name = format!("{from_address}::send_message_to_l1_syscall");
+                let fn_id =
+                    TraceWriter::ensure_function_id(&mut *writer, &name, trace_path, Line(1));
+                // Validated before the writer was created.
+                let to = eth_address_20_bytes(to_address)?;
+                let eth_id = TraceWriter::ensure_type_id(&mut *writer, TypeKind::Raw, "EthAddress");
+                let _ = TraceWriter::arg(
+                    &mut *writer,
+                    "to_address",
+                    ValueRecord::Raw {
+                        r: to.clone(),
+                        type_id: eth_id,
+                    },
+                );
+                // The syscall takes its payload as a `Span<felt252>`.
+                let span_id =
+                    TraceWriter::ensure_type_id(&mut *writer, TypeKind::Seq, "Span<felt252>");
+                let _ = TraceWriter::arg(
+                    &mut *writer,
+                    "payload",
+                    ValueRecord::Sequence {
+                        elements: payload
+                            .iter()
+                            .map(|felt| str_value(felt, str_type_id))
+                            .collect(),
+                        is_slice: true,
+                        type_id: span_id,
+                    },
+                );
+                TraceWriter::register_call(&mut *writer, fn_id, vec![]);
+                TraceWriter::register_return(&mut *writer, NONE_VALUE);
+                // The message as an io_event tagged `L1Message:<from>` in
+                // its metadata.  The text starts with the same tag, as a
+                // StarkNet event's text does, so a reader that shows only
+                // the text still sees what the record is.
+                let metadata = format!("L1Message:{from_address}");
+                let content = format!("{metadata} to={to} payload=[{}]", payload.join(", "));
                 TraceWriter::register_special_event(
                     &mut *writer,
                     EventLogKind::EvmEvent,
@@ -1638,6 +1764,70 @@ mod tests {
             if name == "event_keys" && value == "[Transfer]"));
         assert!(matches!(&events[3], TraceEvent::Variable { name, value }
             if name == "event_data" && value == "[0x1, 0x3, 100]"));
+    }
+
+    #[test]
+    fn test_convert_l1_message() {
+        let entries = vec![TraceEntry::L1Message {
+            from_address: "0xfeed".to_string(),
+            to_address: "0x1234".to_string(),
+            payload: vec!["0x0".to_string(), "7".to_string()],
+        }];
+
+        let events = convert_snforge_trace(&entries);
+
+        assert_eq!(
+            events,
+            vec![
+                TraceEvent::Step { line: 1 },
+                TraceEvent::Call {
+                    name: "0xfeed::send_message_to_l1_syscall".to_string()
+                },
+                TraceEvent::Variable {
+                    name: "to_address".to_string(),
+                    value: "0x1234".to_string()
+                },
+                TraceEvent::Variable {
+                    name: "payload".to_string(),
+                    value: "[0x0, 7]".to_string()
+                },
+                TraceEvent::Return,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_eth_address_20_bytes() {
+        // Padded to 20 bytes, lower-cased, leading zeros allowed.
+        assert_eq!(
+            eth_address_20_bytes("0x1234").unwrap(),
+            "0x0000000000000000000000000000000000001234"
+        );
+        assert_eq!(
+            eth_address_20_bytes("0xAe0Ee0A63A2cE6BaeEFFE56e7714FB4EFE48D419").unwrap(),
+            "0xae0ee0a63a2ce6baeeffe56e7714fb4efe48d419"
+        );
+        assert_eq!(
+            eth_address_20_bytes("0x00ae0ee0a63a2ce6baeeffe56e7714fb4efe48d419").unwrap(),
+            "0xae0ee0a63a2ce6baeeffe56e7714fb4efe48d419"
+        );
+        assert_eq!(
+            eth_address_20_bytes("0x0").unwrap(),
+            "0x0000000000000000000000000000000000000000"
+        );
+        // Wider than 160 bits, not hex, or no digits: refused.
+        for bad in [
+            "0x1ae0ee0a63a2ce6baeeffe56e7714fb4efe48d419",
+            "0xzz",
+            "0x",
+            "",
+        ] {
+            let err = eth_address_20_bytes(bad).expect_err(bad);
+            assert_eq!(
+                err.to_string(),
+                format!("l1_message to_address {bad:?} is not a 20-byte Ethereum address")
+            );
+        }
     }
 
     #[test]

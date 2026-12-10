@@ -1,0 +1,41 @@
+{
+  "test_name": "test_l1_messaging",
+  "contract_address": "0xfeed",
+  "entries": [
+    {
+      "type": "contract_call",
+      "caller": "0x1",
+      "callee": "0xfeed",
+      "selector": "withdraw",
+      "calldata": [
+        "0x5",
+        "1000"
+      ]
+    },
+    {
+      "type": "l1_message",
+      "from_address": "0xfeed",
+      "to_address": "0xAe0Ee0A63A2cE6BaeEFFE56e7714FB4EFE48D419",
+      "payload": [
+        "0x0",
+        "0x5",
+        "1000"
+      ]
+    },
+    {
+      "type": "contract_call",
+      "caller": "0x1",
+      "callee": "0xfeed",
+      "selector": "ping",
+      "calldata": []
+    },
+    {
+      "type": "l1_message",
+      "from_address": "0xfeed",
+      "to_address": "0x1234",
+      "payload": [
+        "0x2a"
+      ]
+    }
+  ]
+}
