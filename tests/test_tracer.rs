@@ -7186,7 +7186,13 @@ fn test_syscalls_test_rejects_unparseable_return_values() {
         (
             serde_json::json!({"type": "l1_message", "from_address": "feed",
                 "to_address": "0x1234", "payload": []}),
-            "l1_message from_address: \"feed\" is not a felt252",
+            "l1_message from_address: \"feed\" is not a contract address",
+        ),
+        (
+            serde_json::json!({"type": "l1_message",
+                "from_address": "0x7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff00",
+                "to_address": "0x1234", "payload": []}),
+            "l1_message from_address: \"0x7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff00\" is not a contract address",
         ),
         (
             serde_json::json!({"type": "storage_read", "contract": "0xcafe",
@@ -7392,6 +7398,21 @@ fn test_storage_test_storage_syscalls_recorded() {
         serde_json::from_slice(&output.stdout).expect("ct-print --full JSON");
     let events = doc["events"].as_array().expect("events array");
 
+    // A syscall frame is named after the contract whose call made it
+    // (`deposit` on 0xcafe), not the trace's top-level address (0x1).
+    assert_eq!(
+        doc["functions"],
+        serde_json::json!([
+            "<toplevel>",
+            "0xcafe::increment",
+            "0xcafe::storage_read",
+            "0xcafe::storage_write",
+            "0xcafe::get",
+            "0xcafe::deposit",
+            "0xcafe::get_caller_address",
+        ])
+    );
+
     let types: Vec<&str> = doc["types"]
         .as_array()
         .expect("types")
@@ -7528,7 +7549,10 @@ fn test_storage_test_storage_syscalls_recorded() {
 /// the outer `i` (100) is the one the `while` counts up from.  `discard`
 /// binds `_`, which is no variable.  `top_of_range` iterates a range
 /// ending at i64::MAX, whose next value does not fit.  The loop variable
-/// carries the type its range's typed bound names (`u32`, `u64`).
+/// carries the type its range's bounds have: a typed literal's suffix
+/// (`2_u32`, `..._u64`) or a bound variable's declared type (`n: u32`).
+/// Bindings the body updates are not type-checked here: the simulator
+/// records them as felt252.
 #[test]
 fn test_for_range_edge_test_range_fixed_at_entry() {
     let (doc, _) = record_and_dump_full(
@@ -7559,7 +7583,7 @@ fn test_for_range_edge_test_range_fixed_at_entry() {
                     let name = v["varname"].as_str().expect("varname").to_string();
                     if matches!(
                         (function.as_str(), line),
-                        ("shadow_outer", 14) | ("top_of_range", 33)
+                        ("grow_bound", 4) | ("shadow_outer", 14) | ("top_of_range", 33)
                     ) {
                         loop_var_types.push((
                             function.clone(),
@@ -7639,6 +7663,9 @@ fn test_for_range_edge_test_range_fixed_at_entry() {
     assert_eq!(
         loop_var_types,
         vec![
+            s("grow_bound", "i", "u32"),
+            s("grow_bound", "i", "u32"),
+            s("grow_bound", "i", "u32"),
             s("shadow_outer", "i", "u32"),
             s("shadow_outer", "i", "u32"),
             s("top_of_range", "j", "u64"),

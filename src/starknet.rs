@@ -174,8 +174,9 @@ pub enum TraceEntry {
     /// 20-byte form) and the payload (`ValueRecord::Sequence` of
     /// `felt252`, a `Span`), and as one `EventLogKind::EvmEvent` io_event
     /// tagged `L1Message:<from_address>` (its metadata, and the start of
-    /// its text).  A destination wider than 20 bytes, and a sender or
-    /// payload item that is not a felt, fail the write.
+    /// its text).  A destination wider than 20 bytes, a sender that is
+    /// not a contract address and a payload item that is not a felt fail
+    /// the write.
     #[serde(rename = "l1_message")]
     L1Message {
         from_address: String,
@@ -311,9 +312,10 @@ fn storage_args(
 
 /// Refuse a trace whose entries carry a value the writer would otherwise
 /// have to make up or misread: an L1 destination that is not a 20-byte
-/// Ethereum address, an L1 sender or payload item, a syscall argument or
-/// a storage slot that is not a felt (a storage slot is below 2**251),
-/// and a syscall return that does not parse as its declared kind.
+/// Ethereum address, an L1 sender that is not a contract address, an L1
+/// payload item, syscall argument or map key that is not a felt, a
+/// storage slot that is not below 2**251, and a syscall return that does
+/// not parse as its declared kind.
 pub fn validate_snforge_entries(entries: &[TraceEntry]) -> Result<()> {
     for entry in entries {
         match entry {
@@ -323,9 +325,9 @@ pub fn validate_snforge_entries(entries: &[TraceEntry]) -> Result<()> {
                 payload,
             } => {
                 eth_address_20_bytes(to_address)?;
-                if felt_bytes(from_address).is_none() {
+                if !u256_bytes(from_address).is_some_and(|b| b < CONTRACT_ADDRESS_BOUND) {
                     return Err(eyre!(
-                        "l1_message from_address: {from_address:?} is not a felt252"
+                        "l1_message from_address: {from_address:?} is not a contract address"
                     ));
                 }
                 if let Some((i, item)) = payload
@@ -882,9 +884,10 @@ pub fn write_starknet_trace(
 
     let str_type_id = TraceWriter::ensure_type_id(&mut *writer, TypeKind::String, "felt252");
 
-    // Recover the trace's `contract_address` field — used as the
-    // qualifying prefix for syscall function names so consumers can
-    // group all of a contract's syscalls under one identity.  Failure
+    // Recover the trace's `contract_address` field — the qualifying
+    // prefix for syscall function names until the first contract call
+    // (see `current_contract` below), so consumers can group all of a
+    // contract's syscalls under one identity.  Failure
     // to re-parse falls back to an empty prefix (the syscall function
     // name then surfaces unprefixed) — the test pin still holds, just
     // without the contract-address grouping.
@@ -903,7 +906,15 @@ pub fn write_starknet_trace(
     // The legacy convert_snforge_trace() path is preserved for unit-test
     // backward compatibility but is no longer the source of truth for
     // writing; it remains exposed for data-conversion fixtures.
+    //
+    // A syscall runs inside the contract call before it: its frame is
+    // named after that call's callee, or after the trace's
+    // `contract_address` before any contract call.
+    let mut current_contract = entry_contract;
     for (line, entry) in (1_u32..).zip(entries.iter()) {
+        if let TraceEntry::ContractCall { callee, .. } = entry {
+            current_contract = callee.clone();
+        }
         match entry {
             TraceEntry::ContractCall {
                 caller,
@@ -1129,10 +1140,10 @@ pub fn write_starknet_trace(
                     Line(line as i64),
                     None,
                 );
-                let qualified = if entry_contract.is_empty() {
+                let qualified = if current_contract.is_empty() {
                     name.clone()
                 } else {
-                    format!("{entry_contract}::{name}")
+                    format!("{current_contract}::{name}")
                 };
                 let fn_id =
                     TraceWriter::ensure_function_id(&mut *writer, &qualified, trace_path, Line(1));

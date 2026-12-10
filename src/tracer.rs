@@ -1505,6 +1505,10 @@ struct WhileLoop {
     header_line: u32,
     body_start_line: u32,
     closing_line: u32,
+    /// The continuation condition, checked at the header before each
+    /// pass.  For a `for` loop it reads `<var> < <end>`; the simulator
+    /// checks against the end's value at loop entry instead (see
+    /// [`ForVar::end`]).
     condition: Expr,
     /// `loop { if <stop> { break ...; }; ... }` loops only: the offset in
     /// `body_statements` of the guard line.  The pass whose guard holds
@@ -2910,7 +2914,18 @@ fn parse_while_loops(lines: &[&str], start: usize, end: usize) -> Vec<WhileLoop>
         // pass.  Bounds the expression parser does not handle leave the
         // loop to the static walk.
         if depth == 1 && trimmed.starts_with("for ") && trimmed.ends_with('{') {
-            if let Some((for_var, condition)) = parse_for_range_header(trimmed) {
+            if let Some((mut for_var, condition)) = parse_for_range_header(trimmed) {
+                // An untyped range takes the declared type of a bound
+                // variable (`for i in 0..n` with `let n: u32 = ...`).
+                if for_var.int_kind.is_none() {
+                    for_var.int_kind =
+                        [&for_var.start, &for_var.end]
+                            .into_iter()
+                            .find_map(|bound| match bound {
+                                Expr::Var(name) => declared_int_kind(&lines[start..k], name),
+                                _ => None,
+                            });
+                }
                 let header_line = (k + 1) as u32;
                 let body_start = k + 1;
                 let mut local_depth: i32 = 1;
@@ -3040,6 +3055,25 @@ fn parse_while_loops(lines: &[&str], start: usize, end: usize) -> Vec<WhileLoop>
         k += 1;
     }
     out
+}
+
+/// The bounded integer type of the last `let [mut] <name>: <T> = ...;` in
+/// `lines` (a function body above the point of use), if `<T>` is one.
+fn declared_int_kind(lines: &[&str], name: &str) -> Option<TypedIntKind> {
+    lines.iter().rev().find_map(|line| {
+        let rest = line.trim().strip_prefix("let ")?;
+        let rest = rest.strip_prefix("mut ").unwrap_or(rest);
+        let (binding, after) = rest.split_once(':')?;
+        if binding.trim() != name {
+            return None;
+        }
+        let ty = after.split_once('=')?.0.trim();
+        match ty {
+            "usize" => Some(TypedIntKind::U32),
+            "u256" => None,
+            other => TypedIntKind::from_str(other),
+        }
+    })
 }
 
 /// Parse a `for <name> in <start>..<end> {` / `for <name> in
@@ -4168,6 +4202,29 @@ fn compute() -> (felt252, felt252, felt252, felt252, felt252) {
 "#;
         let vars = parse_return_expression(source);
         assert_eq!(vars, vec!["a", "b", "sum_val", "doubled", "final_result"]);
+    }
+
+    #[test]
+    fn test_declared_int_kind() {
+        let body = [
+            "fn f() -> u32 {",
+            "    let mut n: u32 = 3;",
+            "    let m: usize = 2;",
+            "    let big: u256 = 1;",
+            "    let n: u64 = 9;",
+            "    let plain = 4;",
+        ];
+        let kind = |name: &str| declared_int_kind(&body, name).map(|k| k.lang_type());
+        // The last binding wins: `n` was re-bound as u64.
+        assert_eq!(kind("n"), Some("u64"));
+        assert_eq!(kind("m"), Some("u32"));
+        assert_eq!(kind("big"), None);
+        assert_eq!(kind("plain"), None);
+        assert_eq!(kind("missing"), None);
+        assert_eq!(
+            declared_int_kind(&body[..2], "n").map(|k| k.lang_type()),
+            Some("u32")
+        );
     }
 
     #[test]
