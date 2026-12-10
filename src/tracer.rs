@@ -4039,4 +4039,218 @@ fn main() -> felt252 {
             "panicked runs must not claim return values from observed_locals"
         );
     }
+
+    #[test]
+    fn test_statement_columns_escaped_quote_inside_string() {
+        // `\"` does not close the string, so the `;` after it is still
+        // inside the literal and does not start a statement.
+        let cols = statement_columns_on_line(r#"    let s = "a\";b"; let t = 1;"#);
+        assert_eq!(cols, vec![5, 22]);
+    }
+
+    #[test]
+    fn test_statement_columns_char_literals() {
+        // `'\''` is one char literal and `';'` holds a semicolon: neither
+        // splits the statement it sits in.
+        let cols = statement_columns_on_line(r"    let c = '\''; let d = ';'; let e = 2;");
+        assert_eq!(cols, vec![5, 19, 32]);
+    }
+
+    #[test]
+    fn test_statement_columns_blank_line_falls_back_to_column_one() {
+        assert_eq!(statement_columns_on_line(""), vec![1]);
+        assert_eq!(statement_columns_on_line("    "), vec![1]);
+    }
+
+    /// Parse `input` with the simulator's expression grammar and evaluate
+    /// it against `vars`.
+    fn eval_str(input: &str, vars: &[(&str, i64)]) -> Option<i64> {
+        let env: std::collections::HashMap<String, i64> =
+            vars.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        eval_expr(&parse_expr(input)?, &env)
+    }
+
+    #[test]
+    fn test_parse_expr_arithmetic() {
+        assert_eq!(eval_str("1 + 2", &[]), Some(3));
+        assert_eq!(eval_str("5 - 3", &[]), Some(2));
+        assert_eq!(eval_str("10 - 4 - 3", &[]), Some(3));
+        assert_eq!(eval_str("2 * 3", &[]), Some(6));
+        assert_eq!(eval_str("2*3*4", &[]), Some(24));
+        assert_eq!(eval_str("1 + 2 * 3", &[]), Some(7));
+        assert_eq!(eval_str("(1 + 2) * 3", &[]), Some(9));
+        assert_eq!(eval_str("((4))", &[]), Some(4));
+        assert_eq!(eval_str("  7  ", &[]), Some(7));
+    }
+
+    #[test]
+    fn test_parse_expr_variables() {
+        assert_eq!(eval_str("acc + i", &[("acc", 10), ("i", 3)]), Some(13));
+        assert_eq!(eval_str("_x * 2", &[("_x", 4)]), Some(8));
+        assert_eq!(eval_str("n_2 - 1", &[("n_2", 4)]), Some(3));
+        // An unbound variable has no value.
+        assert_eq!(eval_str("missing + 1", &[]), None);
+    }
+
+    #[test]
+    fn test_parse_expr_comparisons() {
+        for (expr, want) in [
+            ("1 < 2", 1),
+            ("2 < 2", 0),
+            ("3 < 2", 0),
+            ("1 <= 2", 1),
+            ("2 <= 2", 1),
+            ("3 <= 2", 0),
+            ("1 > 2", 0),
+            ("2 > 2", 0),
+            ("3 > 2", 1),
+            ("1 >= 2", 0),
+            ("2 >= 2", 1),
+            ("3 >= 2", 1),
+            ("2 == 2", 1),
+            ("2 == 3", 0),
+            ("2 != 2", 0),
+            ("2 != 3", 1),
+            ("i < n", 1),
+        ] {
+            assert_eq!(eval_str(expr, &[("i", 1), ("n", 5)]), Some(want), "{expr}");
+        }
+    }
+
+    #[test]
+    fn test_parse_expr_logic() {
+        for (expr, want) in [
+            ("1 && 1", 1),
+            ("1 && 0", 0),
+            ("0 && 1", 0),
+            ("0 && 0", 0),
+            ("1 || 1", 1),
+            ("1 || 0", 1),
+            ("0 || 1", 1),
+            ("0 || 0", 0),
+            ("1 < 2 && 3 >= 3", 1),
+            ("1 > 2 || 3 == 3", 1),
+            ("1 > 2 || 3 != 3", 0),
+            ("i < 10 && i != 5", 1),
+        ] {
+            assert_eq!(eval_str(expr, &[("i", 4)]), Some(want), "{expr}");
+        }
+    }
+
+    #[test]
+    fn test_parse_expr_rejects_input_outside_the_grammar() {
+        for expr in ["", "1 2", "1 +", "(1 + 2", "a.b", "f(x)", "x / 2", "-1"] {
+            assert!(parse_expr(expr).is_none(), "{expr:?} should not parse");
+        }
+    }
+
+    #[test]
+    fn test_parse_assignment_statement() {
+        let st = parse_assignment_statement("        acc = acc + i;").expect("assignment");
+        assert_eq!(st.target, "acc");
+        let env = [("acc".to_string(), 5), ("i".to_string(), 2)]
+            .into_iter()
+            .collect();
+        assert_eq!(eval_expr(&st.rhs, &env), Some(7));
+
+        let st = parse_assignment_statement("my_count = 3;").expect("assignment");
+        assert_eq!(st.target, "my_count");
+    }
+
+    #[test]
+    fn test_parse_assignment_statement_rejects_non_assignments() {
+        for line in [
+            "x == 1;",
+            "x <= 1;",
+            "x >= 1;",
+            "x != 1;",
+            "= 1;",
+            "self.x = 1;",
+            "arr[0] = 1;",
+            "let y = 1;",
+            "x = foo(1);",
+            "return x;",
+        ] {
+            assert!(parse_assignment_statement(line).is_none(), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn test_parse_let_int_init() {
+        assert_eq!(parse_let_int_init("let x = 5;"), Some(("x".to_string(), 5)));
+        assert_eq!(
+            parse_let_int_init("    let mut acc = 0;"),
+            Some(("acc".to_string(), 0))
+        );
+        assert_eq!(
+            parse_let_int_init("let mut i: u32 = 10;"),
+            Some(("i".to_string(), 10))
+        );
+        assert_eq!(
+            parse_let_int_init("let n: felt252 = 42"),
+            Some(("n".to_string(), 42))
+        );
+        assert_eq!(parse_let_int_init("let y = foo();"), None);
+        assert_eq!(parse_let_int_init("let (a, b) = (1, 2);"), None);
+        assert_eq!(parse_let_int_init("let = 3;"), None);
+        assert_eq!(parse_let_int_init("x = 3;"), None);
+    }
+
+    #[test]
+    fn test_felt_decimal_to_bytes() {
+        assert_eq!(felt_decimal_to_bytes("0", 31), vec![0]);
+        assert_eq!(felt_decimal_to_bytes("65", 31), vec![65]);
+        assert_eq!(felt_decimal_to_bytes("255", 31), vec![255]);
+        assert_eq!(felt_decimal_to_bytes("256", 31), vec![1, 0]);
+        assert_eq!(felt_decimal_to_bytes("258", 31), vec![1, 2]);
+        // 'abcd' packed big-endian.
+        assert_eq!(felt_decimal_to_bytes("1633837924", 31), b"abcd".to_vec());
+        // `max_len` keeps the low-order bytes: 0x010203 capped to 2 bytes.
+        assert_eq!(felt_decimal_to_bytes("66051", 2), vec![2, 3]);
+        assert_eq!(felt_decimal_to_bytes("66051", 3), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn test_bytes_to_printable_run() {
+        assert_eq!(bytes_to_printable_run(b"\x00\x01hello\x00ab"), "hello");
+        // The longest run wins wherever it sits.
+        assert_eq!(bytes_to_printable_run(b"abcde\x00fg"), "abcde");
+        assert_eq!(bytes_to_printable_run(b"ab\x00cdefg"), "cdefg");
+        // Of two equally long runs the first is kept.
+        assert_eq!(bytes_to_printable_run(b"abc\x00def"), "abc");
+        // Surrounding spaces are trimmed; `~` is printable, DEL is not.
+        assert_eq!(bytes_to_printable_run(b"  hi ~  \x7f"), "hi ~");
+        assert_eq!(bytes_to_printable_run(b"\x00\x1f"), "");
+    }
+
+    #[test]
+    fn test_decode_cairo_panic_message() {
+        // 'assertion failed' as one short-string felt, framed by small
+        // integers (tags / lengths) that carry no text.
+        let values = ["0", "129534570244439203150460526232282621284", "16"];
+        assert_eq!(decode_cairo_panic_message(&values), "assertion failed");
+
+        // Several text felts join with a space.
+        let values = ["1354566911789255062900", "2054947582203734680691"];
+        assert_eq!(decode_cairo_panic_message(&values), "Index out of bounds");
+
+        // Runs shorter than four characters are dropped ('abc'); four
+        // characters ('abcd') are kept.
+        let values = ["6382179", "1633837924"];
+        assert_eq!(decode_cairo_panic_message(&values), "abcd");
+
+        // Numeric-only payloads decode to nothing.
+        let values = [7u64, 1, 0];
+        assert_eq!(decode_cairo_panic_message(&values), "");
+    }
+
+    #[test]
+    fn test_statement_columns_semicolons_inside_brackets_parens_and_braces() {
+        // Only top-level `;` split; nested ones in `[...]`, `(...)` and
+        // `{...}` stay inside their statement.
+        let cols = statement_columns_on_line(
+            "    let a = [1; 3]; let b = f(x; y); let c = { z; w }; d();",
+        );
+        assert_eq!(cols, vec![5, 21, 38, 56]);
+    }
 }
