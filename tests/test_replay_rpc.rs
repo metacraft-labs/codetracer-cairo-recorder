@@ -345,6 +345,27 @@ fn test_get_class_at_rejects_cairo0() {
     );
 }
 
+/// A Sierra class is recognised by its `sierra_program` field: a class
+/// that carries one is parsed as Sierra even when the node also returns
+/// a `program` field, so only classes that lack `sierra_program` are
+/// rejected as Cairo 0.
+#[test]
+fn test_get_class_at_accepts_sierra_class_with_extra_program_field() {
+    let mut body: serde_json::Value =
+        serde_json::from_str(&minimal_sierra_class_json()).expect("fixture JSON");
+    body["result"]["program"] = serde_json::json!("unexpected-extra-field");
+    let server = spawn_mock_rpc(body.to_string());
+    let url = server.url().to_string();
+
+    let client = StarknetRpcClient::new(&url);
+    let block_id = serde_json::json!("latest");
+    let result = client.get_class_at(&block_id, "0xcafe");
+    let _request_body = server.join();
+
+    let class = result.expect("a class with sierra_program must parse as Sierra");
+    assert_eq!(class.entry_points_by_type.external.len(), 1);
+}
+
 // ---------------------------------------------------------------------------
 // find_entry_point / reexecute_entry_point tests
 // ---------------------------------------------------------------------------
@@ -406,4 +427,48 @@ fn test_reexecute_entry_point_unknown_selector() {
         "no entry point with selector 0xdeadbeef found in class \
          (external: 1, l1_handler: 0, constructor: 0)"
     );
+}
+
+/// Compile `test-programs/starknet/simple_contract.cairo` into a Sierra
+/// contract class, the shape `starknet_getClassAt` returns.
+fn compile_simple_contract() -> SierraContractClass {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("test-programs/starknet/simple_contract.cairo");
+    cairo_lang_starknet::compile::compile_path(
+        &path,
+        None,
+        cairo_lang_compiler::CompilerConfig {
+            replace_ids: true,
+            ..Default::default()
+        },
+        cairo_lang_lowering::utils::InliningStrategy::Default,
+    )
+    .expect("simple_contract.cairo should compile")
+}
+
+/// Calldata felts are `0x`-prefixed hex or bare decimal; anything else
+/// is rejected with an error naming the offending felt, before the
+/// entry point is run.
+#[test]
+fn test_reexecute_entry_point_rejects_malformed_calldata_felt() {
+    let class = compile_simple_contract();
+    let selector = format!(
+        "0x{}",
+        class.entry_points_by_type.external[0]
+            .selector
+            .to_str_radix(16)
+    );
+
+    for (felt, kind) in [
+        ("zz", "invalid decimal felt zz"),
+        ("0xzz", "invalid hex felt 0xzz"),
+    ] {
+        let err = reexecute_entry_point(&class, &selector, &[felt.to_string()])
+            .expect_err("a malformed calldata felt must be rejected");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.starts_with(&format!("failed to parse calldata felt: {felt}: {kind}")),
+            "unexpected error: {msg}"
+        );
+    }
 }
