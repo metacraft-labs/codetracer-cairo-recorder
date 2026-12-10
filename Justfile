@@ -386,3 +386,19 @@ onchain-with-voyager-key IDENTITY *CMD:
 #   just onchain-voyager-class-source ~/m/bt-cairo/.secrets/bt-cairo-arch.agekey OUT 0x78a3…
 onchain-voyager-class-source IDENTITY OUT +HASHES:
     just onchain-with-voyager-key "{{IDENTITY}}" -- onchain/voyager-class-source.sh "{{OUT}}" {{HASHES}}
+
+# --- Cairo Native / sierra-emu tracing -----------------------------------------
+#
+# `native/` is a separate package with its own lock (see native/README.md): it
+# builds Cairo Native, which needs an LLVM/MLIR 19 toolchain, and keeps its
+# dependency tree out of the recorder's `cargo test --locked`. It reuses the
+# recorder's ./corelib and the ct-print sibling. Point the three variables at the
+# LLVM 19 install first, e.g. MLIR_SYS_190_PREFIX=LLVM_SYS_191_PREFIX=
+# TABLEGEN_190_PREFIX=/usr/lib/llvm-19.
+# ci-test-audit: manual-only (needs an LLVM/MLIR 19 toolchain, which neither the dev shell nor CI provides yet)
+native-test:
+  cd native && cargo test --locked
+
+# Time CASM, Cairo Native and sierra-emu tracing of native/test-programs/fib_loops.cairo.
+native-bench REPS="5":
+  cd native && cargo run --release --locked -- bench test-programs/fib_loops.cairo -o target/bench-out --repetitions {{REPS}}
