@@ -192,12 +192,15 @@ fn is_builtin(
     )
 }
 
-fn ct_files(dir: &Path) -> Result<Vec<PathBuf>> {
+/// The `.ct` files in `dir`, with what identifies a write to each.
+fn ct_files(dir: &Path) -> Result<Vec<(PathBuf, std::time::SystemTime, u64)>> {
     let mut v = Vec::new();
     for e in std::fs::read_dir(dir)? {
-        let p = e?.path();
+        let e = e?;
+        let p = e.path();
         if p.extension().is_some_and(|x| x == "ct") {
-            v.push(p);
+            let m = e.metadata()?;
+            v.push((p, m.modified()?, m.len()));
         }
     }
     Ok(v)
@@ -434,10 +437,13 @@ pub fn write_ctfs(
         .map_err(|e| eyre!("{e}"))?;
     writer.close().map_err(|e| eyre!("{e}"))?;
 
-    // The writer names the `.ct` container itself; find the one it added.
+    // The writer names the `.ct` container itself (after the program); find
+    // the one it wrote: new, or rewritten when recording into a directory that
+    // already holds a recording of the same program.
     let new: Vec<PathBuf> = ct_files(out_dir)?
         .into_iter()
-        .filter(|p| !before.contains(p))
+        .filter(|f| !before.contains(f))
+        .map(|(p, _, _)| p)
         .collect();
     let [ct_file] = <[PathBuf; 1]>::try_from(new.clone()).map_err(|_| {
         eyre!(
