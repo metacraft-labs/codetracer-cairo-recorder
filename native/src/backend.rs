@@ -86,9 +86,9 @@ fn holds_array(value: &Value) -> bool {
 }
 
 /// Cairo Native 0.9.0-rc.6's trace dump crashes the process (SIGSEGV in its
-/// `value_from_ptr`) when a live variable is an array, or contains one: it
-/// reads the array's data pointer through one indirection too many. A
-/// sierra-emu run, whose trace equals the native one statement for statement,
+/// `value_from_ptr`, while it reads the elements through `ArrayAbi::ptr`)
+/// when a live variable is an array, or contains one; the root cause is not
+/// pinned down. A sierra-emu run, whose trace equals the native one statement for statement,
 /// shows beforehand whether any statement will have an array live; such a run
 /// is refused instead of crashing the recorder.
 fn refuse_native_arrays(program: &Program, entry: &FunctionId) -> Result<()> {
