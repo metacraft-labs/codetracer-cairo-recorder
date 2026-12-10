@@ -7,7 +7,9 @@
       "caller": "0x1",
       "callee": "0xcafe",
       "selector": "increment",
-      "calldata": ["7"]
+      "calldata": [
+        "7"
+      ]
     },
     {
       "type": "storage_read",
@@ -37,6 +39,42 @@
       "key": "value",
       "address": "0x1afeeaff0ed5cee7d05a21078399c2f56226b0cd5657062500cef4c4e736f85",
       "value": "7"
+    },
+    {
+      "type": "contract_call",
+      "caller": "0xa11ce",
+      "callee": "0xcafe",
+      "selector": "deposit",
+      "calldata": [
+        "100"
+      ]
+    },
+    {
+      "type": "syscall",
+      "name": "get_caller_address",
+      "return_kind": "address",
+      "return_value": "0xa11ce"
+    },
+    {
+      "type": "storage_read",
+      "contract": "0xcafe",
+      "key": "balances",
+      "map_keys": [
+        "0xa11ce"
+      ],
+      "address": "0x208f22428ba19af18fd21664aea56f46c4c27fe10707790a68e020f40d48da4",
+      "value": "0"
+    },
+    {
+      "type": "storage_write",
+      "contract": "0xcafe",
+      "key": "balances",
+      "map_keys": [
+        "0xa11ce"
+      ],
+      "address": "0x208f22428ba19af18fd21664aea56f46c4c27fe10707790a68e020f40d48da4",
+      "old_value": "0",
+      "new_value": "100"
     }
   ]
 }

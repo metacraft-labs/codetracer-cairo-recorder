@@ -74,23 +74,30 @@ pub enum TraceEntry {
         dispatcher_trait: String,
     },
 
-    /// A storage read operation.  `key` names the variable; `address`
-    /// (optional) is the storage slot read, as a felt string.
+    /// A storage read operation.  `key` names the variable; `map_keys`
+    /// (optional) are the keys of a `Map` entry, outermost first, as felt
+    /// strings; `address` (optional) is the storage slot read, as a
+    /// number below 2**251.  The slot is recorded as a `StorageAddress`
+    /// and the map keys as an `Array<felt252>`.
     #[serde(rename = "storage_read")]
     StorageRead {
         contract: String,
         key: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        map_keys: Vec<String>,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         address: String,
         value: String,
     },
 
-    /// A storage write operation.  `key` names the variable; `address`
-    /// (optional) is the storage slot written, as a felt string.
+    /// A storage write operation, with the fields of
+    /// [`TraceEntry::StorageRead`] and the slot's old and new values.
     #[serde(rename = "storage_write")]
     StorageWrite {
         contract: String,
         key: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        map_keys: Vec<String>,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         address: String,
         old_value: String,
@@ -258,6 +265,50 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A storage variable as the io text names it: `<key>`, or for a `Map`
+/// entry `<key>[<map key>, ...]`.
+fn storage_path(key: &str, map_keys: &[String]) -> String {
+    if map_keys.is_empty() {
+        key.to_string()
+    } else {
+        format!("{key}[{}]", map_keys.join(", "))
+    }
+}
+
+/// Write the args a storage access shares: `key`, then `map_keys` (an
+/// `Array<felt252>`, for a `Map` entry) and `address` (the slot, a
+/// `StorageAddress` of 32 bytes) when the trace carries them.
+fn storage_args(
+    writer: &mut dyn TraceWriter,
+    key: &str,
+    map_keys: &[String],
+    address: &str,
+    str_type_id: codetracer_trace_types::TypeId,
+) {
+    let _ = TraceWriter::arg(writer, "key", str_value(key, str_type_id));
+    if !map_keys.is_empty() {
+        let type_id = TraceWriter::ensure_type_id(writer, TypeKind::Seq, "Array<felt252>");
+        let elements = map_keys.iter().map(|k| str_value(k, str_type_id)).collect();
+        let _ = TraceWriter::arg(
+            writer,
+            "map_keys",
+            ValueRecord::Sequence {
+                elements,
+                is_slice: false,
+                type_id,
+            },
+        );
+    }
+    if !address.is_empty() {
+        // Validated before writing; the fallback keeps the text as given.
+        let r = u256_bytes(address)
+            .map(|b| format!("0x{}", hex(&b)))
+            .unwrap_or_else(|| address.to_string());
+        let type_id = TraceWriter::ensure_type_id(writer, TypeKind::Raw, "StorageAddress");
+        let _ = TraceWriter::arg(writer, "address", ValueRecord::Raw { r, type_id });
+    }
+}
+
 /// Refuse a trace whose entries carry a value the writer would otherwise
 /// have to make up or misread: an L1 destination that is not a 20-byte
 /// Ethereum address, an L1 sender or payload item, a syscall argument or
@@ -298,12 +349,14 @@ pub fn validate_snforge_entries(entries: &[TraceEntry]) -> Result<()> {
             TraceEntry::StorageRead {
                 contract,
                 key,
+                map_keys,
                 address,
                 ..
             }
             | TraceEntry::StorageWrite {
                 contract,
                 key,
+                map_keys,
                 address,
                 ..
             } => {
@@ -311,6 +364,11 @@ pub fn validate_snforge_entries(entries: &[TraceEntry]) -> Result<()> {
                     TraceEntry::StorageRead { .. } => "storage_read",
                     _ => "storage_write",
                 };
+                if let Some(bad) = map_keys.iter().find(|k| felt_bytes(k).is_none()) {
+                    return Err(eyre!(
+                        "{op} {contract}:{key}: map key {bad:?} is not a felt252"
+                    ));
+                }
                 if !address.is_empty()
                     && !u256_bytes(address).is_some_and(|b| b < STORAGE_ADDRESS_BOUND)
                 {
@@ -617,6 +675,7 @@ pub fn convert_snforge_trace(entries: &[TraceEntry]) -> Vec<TraceEvent> {
             TraceEntry::StorageRead {
                 contract,
                 key,
+                map_keys,
                 value,
                 ..
             } => {
@@ -626,7 +685,7 @@ pub fn convert_snforge_trace(entries: &[TraceEntry]) -> Vec<TraceEvent> {
                 });
                 events.push(TraceEvent::Variable {
                     name: "key".to_string(),
-                    value: key.clone(),
+                    value: storage_path(key, map_keys),
                 });
                 events.push(TraceEvent::Variable {
                     name: "value".to_string(),
@@ -637,6 +696,7 @@ pub fn convert_snforge_trace(entries: &[TraceEntry]) -> Vec<TraceEvent> {
             TraceEntry::StorageWrite {
                 contract,
                 key,
+                map_keys,
                 old_value,
                 new_value,
                 ..
@@ -647,7 +707,7 @@ pub fn convert_snforge_trace(entries: &[TraceEntry]) -> Vec<TraceEvent> {
                 });
                 events.push(TraceEvent::Variable {
                     name: "key".to_string(),
-                    value: key.clone(),
+                    value: storage_path(key, map_keys),
                 });
                 events.push(TraceEvent::Variable {
                     name: "old_value".to_string(),
@@ -939,6 +999,7 @@ pub fn write_starknet_trace(
             TraceEntry::StorageRead {
                 contract,
                 key,
+                map_keys,
                 address,
                 value,
             } => {
@@ -957,25 +1018,22 @@ pub fn write_starknet_trace(
                 let name = format!("{}::storage_read", contract);
                 let fn_id =
                     TraceWriter::ensure_function_id(&mut *writer, &name, trace_path, Line(1));
-                let _ = TraceWriter::arg(&mut *writer, "key", str_value(key, str_type_id));
-                if !address.is_empty() {
-                    let _ =
-                        TraceWriter::arg(&mut *writer, "address", str_value(address, str_type_id));
-                }
+                storage_args(&mut *writer, key, map_keys, address, str_type_id);
                 let _ = TraceWriter::arg(&mut *writer, "value", str_value(value, str_type_id));
                 TraceWriter::register_call(&mut *writer, fn_id, vec![]);
                 TraceWriter::register_return(&mut *writer, NONE_VALUE);
                 // Surface the storage op as a canonical io_event so the
                 // event log reflects the on-chain state read.  The
                 // metadata is the bare op tag ("StorageRead") and the
-                // content carries `<contract>:<key>=<value>`.  This pairs
+                // content carries `<contract>:<key>=<value>` (a map
+                // entry's key as `<key>[<map key>]`).  This pairs
                 // with the corresponding StorageWrite arm below — both
                 // route through register_special_event with the
                 // canonical EventLogKind::Read / Write tags so frontend
                 // consumers can render storage I/O alongside contract
                 // events without re-parsing the call frame.
                 let metadata = "StorageRead";
-                let content = format!("{contract}:{key}={value}");
+                let content = format!("{contract}:{}={value}", storage_path(key, map_keys));
                 TraceWriter::register_special_event(
                     &mut *writer,
                     EventLogKind::Read,
@@ -986,6 +1044,7 @@ pub fn write_starknet_trace(
             TraceEntry::StorageWrite {
                 contract,
                 key,
+                map_keys,
                 address,
                 old_value,
                 new_value,
@@ -1005,11 +1064,7 @@ pub fn write_starknet_trace(
                 let name = format!("{}::storage_write", contract);
                 let fn_id =
                     TraceWriter::ensure_function_id(&mut *writer, &name, trace_path, Line(1));
-                let _ = TraceWriter::arg(&mut *writer, "key", str_value(key, str_type_id));
-                if !address.is_empty() {
-                    let _ =
-                        TraceWriter::arg(&mut *writer, "address", str_value(address, str_type_id));
-                }
+                storage_args(&mut *writer, key, map_keys, address, str_type_id);
                 let _ =
                     TraceWriter::arg(&mut *writer, "old_value", str_value(old_value, str_type_id));
                 let _ =
@@ -1021,7 +1076,10 @@ pub fn write_starknet_trace(
                 // and new felt values so a downstream consumer can
                 // diff the storage slot without rebuilding state.
                 let metadata = "StorageWrite";
-                let content = format!("{contract}:{key}={old_value}->{new_value}");
+                let content = format!(
+                    "{contract}:{}={old_value}->{new_value}",
+                    storage_path(key, map_keys)
+                );
                 TraceWriter::register_special_event(
                     &mut *writer,
                     EventLogKind::Write,
@@ -1976,12 +2034,14 @@ mod tests {
             TraceEntry::StorageRead {
                 contract: "0x2".to_string(),
                 key: "balance".to_string(),
+                map_keys: vec![],
                 address: String::new(),
                 value: "0".to_string(),
             },
             TraceEntry::StorageWrite {
                 contract: "0x2".to_string(),
                 key: "balance".to_string(),
+                map_keys: vec![],
                 address: String::new(),
                 old_value: "0".to_string(),
                 new_value: "42".to_string(),
@@ -2056,6 +2116,7 @@ mod tests {
         let entries = vec![TraceEntry::StorageRead {
             contract: "0x2".to_string(),
             key: "balance".to_string(),
+            map_keys: vec![],
             address: String::new(),
             value: "500".to_string(),
         }];
@@ -2077,6 +2138,7 @@ mod tests {
         let entries = vec![TraceEntry::StorageWrite {
             contract: "0x2".to_string(),
             key: "balance".to_string(),
+            map_keys: vec![],
             address: String::new(),
             old_value: "500".to_string(),
             new_value: "600".to_string(),
@@ -2137,6 +2199,26 @@ mod tests {
                 },
                 TraceEvent::Return,
             ]
+        );
+    }
+
+    #[test]
+    fn test_convert_storage_map_entry_names_its_key() {
+        let entries = vec![TraceEntry::StorageWrite {
+            contract: "0xcafe".to_string(),
+            key: "balances".to_string(),
+            map_keys: vec!["0xa11ce".to_string()],
+            address: "0x208f".to_string(),
+            old_value: "0".to_string(),
+            new_value: "100".to_string(),
+        }];
+        let events = convert_snforge_trace(&entries);
+        assert_eq!(
+            events[2],
+            TraceEvent::Variable {
+                name: "key".to_string(),
+                value: "balances[0xa11ce]".to_string()
+            }
         );
     }
 

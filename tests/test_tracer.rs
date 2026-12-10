@@ -2625,7 +2625,7 @@ fn test_storage_test_via_ct_print_full() {
     // Sanity-check the parsed entry shape so a regression in the JSON
     // schema parser fails here loudly rather than via the downstream
     // CTFS comparison.
-    assert_eq!(entries.len(), 5, "expected 5 entries; got {entries:?}");
+    assert_eq!(entries.len(), 9, "expected 9 entries; got {entries:?}");
 
     codetracer_cairo_recorder::starknet::write_starknet_trace(&trace_path, &entries, &out_dir)
         .expect("write_starknet_trace should succeed");
@@ -2664,7 +2664,8 @@ fn test_storage_test_via_ct_print_full() {
         .collect();
     // The exact dedup behaviour of `ensure_function_id` keeps each
     // distinct name once.  For this fixture the deduped set is
-    // [increment, storage_read, storage_write, get].
+    // [increment, storage_read, storage_write, get, deposit,
+    // get_caller_address].
     let bare_fns: Vec<String> = functions
         .iter()
         .map(|f| f.rsplit("::").next().unwrap().to_string())
@@ -2680,13 +2681,16 @@ fn test_storage_test_via_ct_print_full() {
             "storage_read".to_string(),
             "storage_write".to_string(),
             "get".to_string(),
+            "deposit".to_string(),
+            "get_caller_address".to_string(),
         ]
     );
 
     // ----- Call sequence — dynamic execution order --------------------
     // `increment` performs read+write, then `get` performs a final
-    // read.  Each contract_call / storage_read / storage_write entry
-    // emits exactly one call frame.
+    // read, then `deposit` reads the caller and reads and writes the
+    // caller's `balances` entry.  Each contract_call / syscall /
+    // storage_read / storage_write entry emits exactly one call frame.
     let call_sequence: Vec<String> = doc["events"]
         .as_array()
         .expect("events array")
@@ -2714,78 +2718,68 @@ fn test_storage_test_via_ct_print_full() {
             "storage_write".to_string(),
             "get".to_string(),
             "storage_read".to_string(),
+            "deposit".to_string(),
+            "get_caller_address".to_string(),
+            "storage_read".to_string(),
+            "storage_write".to_string(),
         ]
     );
 
     // ----- counts -----------------------------------------------------
-    // 5 entries → 5 call frames + per-entry register_step (5) + the
-    // implicit `start()` step the writer emits at line 1 = 6 step
+    // 9 entries → 9 call frames + per-entry register_step (9) + the
+    // implicit `start()` step the writer emits at line 1 = 10 step
     // events.  Storage read/write entries also emit a canonical
     // `register_special_event(EventLogKind::Read|Write, ...)` so the
-    // io_events count is `2 (reads) + 1 (write) = 3`.  This matches the
+    // io_events count is `3 (reads) + 2 (writes) = 5`.  This matches the
     // M10 spec target — every `#[storage]` op surfaces as both a call
     // frame and an io_event.
     let counts = &doc["counts"];
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(counts["calls"].as_u64(), Some(6), "calls; counts={counts}");
-    assert_eq!(counts["steps"].as_u64(), Some(6), "steps; counts={counts}");
+    assert_eq!(counts["calls"].as_u64(), Some(10), "calls; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(10), "steps; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
-        Some(3),
+        Some(5),
         "io_events; counts={counts}"
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 6 steps + 6 call_entry + 6 call_exit + 3 io_events = 21 events.
+    // 10 steps + 10 call_entry + 10 call_exit + 5 io_events = 35 events.
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 21, "events.len()");
+    assert_eq!(events.len(), 35, "events.len()");
 
     // ----- io_event sequence -----------------------------------------
     // The fixture executes:
     //   increment(7) → storage_read("value")=0, storage_write("value", 0→7)
     //   get()        → storage_read("value")=7
-    // so the io_event sequence is exactly Read, Write, Read with the
-    // matching `<contract>:<key>=<value(s)>` text baked in.
-    let io_events: Vec<&serde_json::Value> = events.iter().filter(|e| e["kind"] == "io").collect();
-    assert_eq!(
-        io_events.len(),
-        3,
-        "expected 3 io events (read, write, read); got {io_events:?}"
-    );
-    let io_pairs: Vec<(String, String)> = io_events
+    //   deposit(100) → storage_read("balances"[0xa11ce])=0,
+    //                  storage_write("balances"[0xa11ce], 0→100)
+    // so the io_event sequence is exactly Read, Write, Read, Read, Write
+    // with the matching `<contract>:<key>=<value(s)>` text, a map entry
+    // naming its key as `<key>[<map key>]`.
+    let io_pairs: Vec<(&str, &str)> = events
         .iter()
+        .filter(|e| e["kind"] == "io")
         .map(|e| {
-            let io_kind = e["io_kind"].as_str().unwrap_or("").to_string();
-            let text = e["text"].as_str().unwrap_or("").to_string();
-            (io_kind, text)
+            (
+                e["io_kind"].as_str().expect("io_kind"),
+                e["text"].as_str().expect("text"),
+            )
         })
         .collect();
-    // Each io_event's `io_kind` is the exact EventLogKind the recorder
-    // wrote: `Read` or `Write`.
-    // The discriminator that downstream consumers actually rely on lives
-    // in the `text` field, where our recorder embeds the
-    // `<contract>:<key>=<value(s)>` payload.  Pin both the kind tag (so a
-    // regression to a non-io variant fails loudly) and the embedded
-    // payload (so a regression in the recorder's content format fails
-    // here rather than at the consumer).
-    assert!(
-        io_pairs[0].0 == "Read" && io_pairs[0].1.contains("0xcafe:value=0"),
-        "first io_event should be a Read of value=0; got {:?}",
-        io_pairs[0]
-    );
-    assert!(
-        io_pairs[1].0 == "Write" && io_pairs[1].1.contains("0xcafe:value=0->7"),
-        "second io_event should be a Write of value 0->7; got {:?}",
-        io_pairs[1]
-    );
-    assert!(
-        io_pairs[2].0 == "Read" && io_pairs[2].1.contains("0xcafe:value=7"),
-        "third io_event should be a Read of value=7; got {:?}",
-        io_pairs[2]
+    assert_eq!(
+        io_pairs,
+        vec![
+            ("Read", "0xcafe:value=0"),
+            ("Write", "0xcafe:value=0->7"),
+            ("Read", "0xcafe:value=7"),
+            ("Read", "0xcafe:balances[0xa11ce]=0"),
+            ("Write", "0xcafe:balances[0xa11ce]=0->100"),
+        ]
     );
 }
 
@@ -7166,6 +7160,11 @@ fn test_syscalls_test_rejects_unparseable_return_values() {
                 "address": "0x800000000000000000000000000000000000000000000000000000000000000"}),
             "storage_write 0xcafe:value: \"0x800000000000000000000000000000000000000000000000000000000000000\" is not a storage address",
         ),
+        (
+            serde_json::json!({"type": "storage_read", "contract": "0xcafe",
+                "key": "balances", "map_keys": ["alice"], "value": "0"}),
+            "storage_read 0xcafe:balances: map key \"alice\" is not a felt252",
+        ),
     ];
     for (i, (entry, expected)) in cases.into_iter().enumerate() {
         let trace_path = tmp_dir.path().join(format!("trace{i}.json"));
@@ -7318,10 +7317,12 @@ fn test_loop_while_for_test_per_iteration_steps() {
 
 /// Each storage access in `storage_test_trace.json` surfaces as a
 /// Call/Return pair (`<contract>::storage_read` / `storage_write`) whose
-/// args capture the variable (`key`), its storage slot (`address`, the
-/// felt the contract reads or writes; for the plain `value` variable it
-/// is `sn_keccak("value")`) and the value(s), and as one io_event tagged
-/// `StorageRead` / `StorageWrite` in its metadata.
+/// args capture the variable (`key`), the map key(s) of a `Map` entry
+/// (`map_keys`), its storage slot (`address`, a `StorageAddress`: for the
+/// plain `value` variable `sn_keccak("value")`, for the caller's
+/// `balances` entry `pedersen(sn_keccak("balances"), caller)`) and the
+/// value(s), and as one io_event tagged `StorageRead` / `StorageWrite` in
+/// its metadata.
 #[test]
 fn test_storage_test_storage_syscalls_recorded() {
     let ct_print = require_ct_print("test_storage_test_storage_syscalls_recorded");
@@ -7352,6 +7353,32 @@ fn test_storage_test_storage_syscalls_recorded() {
         serde_json::from_slice(&output.stdout).expect("ct-print --full JSON");
     let events = doc["events"].as_array().expect("events array");
 
+    let types: Vec<&str> = doc["types"]
+        .as_array()
+        .expect("types")
+        .iter()
+        .map(|t| t.as_str().expect("type name"))
+        .collect();
+    // `<kind>:<type>:<payload>`, a sequence's elements in brackets.
+    fn render(v: &serde_json::Value, types: &[&str]) -> String {
+        let ty = types[v["type_id"].as_u64().expect("type_id") as usize];
+        let kind = v["kind"].as_str().expect("kind");
+        let payload = match kind {
+            "String" => v["text"].as_str().expect("text").to_string(),
+            "Raw" => v["r"].as_str().expect("r").to_string(),
+            "Sequence" => {
+                let items: Vec<String> = v["elements"]
+                    .as_array()
+                    .expect("elements")
+                    .iter()
+                    .map(|e| render(e, types))
+                    .collect();
+                format!("[{}]", items.join(", "))
+            }
+            other => panic!("unexpected value kind {other}: {v}"),
+        };
+        format!("{kind}:{ty}:{payload}")
+    }
     let storage_calls: Vec<(String, Vec<(String, String)>)> = events
         .iter()
         .filter(|e| {
@@ -7368,34 +7395,66 @@ fn test_storage_test_storage_syscalls_recorded() {
                 .map(|a| {
                     (
                         a["varname"].as_str().expect("varname").to_string(),
-                        a["value"]["text"].as_str().expect("felt text").to_string(),
+                        render(&a["value"], &types),
                     )
                 })
                 .collect();
             (e["function"].as_str().expect("function").to_string(), args)
         })
         .collect();
-    let slot = "0x1afeeaff0ed5cee7d05a21078399c2f56226b0cd5657062500cef4c4e736f85";
+    let value_slot =
+        "Raw:StorageAddress:0x01afeeaff0ed5cee7d05a21078399c2f56226b0cd5657062500cef4c4e736f85";
+    let balance_slot =
+        "Raw:StorageAddress:0x0208f22428ba19af18fd21664aea56f46c4c27fe10707790a68e020f40d48da4";
     let a = |n: &str, v: &str| (n.to_string(), v.to_string());
+    let felt = |n: &str, v: &str| (n.to_string(), format!("String:felt252:{v}"));
+    let alice = "Sequence:Array<felt252>:[String:felt252:0xa11ce]";
     assert_eq!(
         storage_calls,
         vec![
             (
                 "0xcafe::storage_read".to_string(),
-                vec![a("key", "value"), a("address", slot), a("value", "0")]
+                vec![
+                    felt("key", "value"),
+                    a("address", value_slot),
+                    felt("value", "0")
+                ]
             ),
             (
                 "0xcafe::storage_write".to_string(),
                 vec![
-                    a("key", "value"),
-                    a("address", slot),
-                    a("old_value", "0"),
-                    a("new_value", "7")
+                    felt("key", "value"),
+                    a("address", value_slot),
+                    felt("old_value", "0"),
+                    felt("new_value", "7")
                 ]
             ),
             (
                 "0xcafe::storage_read".to_string(),
-                vec![a("key", "value"), a("address", slot), a("value", "7")]
+                vec![
+                    felt("key", "value"),
+                    a("address", value_slot),
+                    felt("value", "7")
+                ]
+            ),
+            (
+                "0xcafe::storage_read".to_string(),
+                vec![
+                    felt("key", "balances"),
+                    a("map_keys", alice),
+                    a("address", balance_slot),
+                    felt("value", "0")
+                ]
+            ),
+            (
+                "0xcafe::storage_write".to_string(),
+                vec![
+                    felt("key", "balances"),
+                    a("map_keys", alice),
+                    a("address", balance_slot),
+                    felt("old_value", "0"),
+                    felt("new_value", "100")
+                ]
             ),
         ]
     );
@@ -7417,6 +7476,8 @@ fn test_storage_test_storage_syscalls_recorded() {
             ("Read", "StorageRead", "0xcafe:value=0"),
             ("Write", "StorageWrite", "0xcafe:value=0->7"),
             ("Read", "StorageRead", "0xcafe:value=7"),
+            ("Read", "StorageRead", "0xcafe:balances[0xa11ce]=0"),
+            ("Write", "StorageWrite", "0xcafe:balances[0xa11ce]=0->100"),
         ]
     );
 }
