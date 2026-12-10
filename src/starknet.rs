@@ -116,6 +116,19 @@ pub enum TraceEntry {
     /// `ValueRecord::String` so the trace stays self-describing without
     /// pretending to know the value's shape.
     ///
+    /// * `"u128"` — like `"u64"`, against a dedicated `u128` type id.
+    /// * `"felt252"` — the felt string, typed `felt252`.
+    /// * `"struct"` — a struct value (`get_block_info`, `get_tx_info`):
+    ///   `return_type` names the struct and `return_fields` lists its
+    ///   fields in order, each with its own `kind` (any of the scalar
+    ///   kinds above) and `value`.  It surfaces as a `ValueRecord::Struct`
+    ///   whose type is `<return_type>{<field>,...}`; `return_value` is
+    ///   unused.
+    ///
+    /// A value that does not parse as its declared kind (and a struct
+    /// return without a type name or fields) is refused before any
+    /// output is written, rather than recorded as a made-up value.
+    ///
     /// `args` (optional) lists the syscall's arguments in call order, each
     /// a named felt; they surface as the frame's call args, typed
     /// `felt252`.  Absent → the frame has no args.
@@ -123,7 +136,12 @@ pub enum TraceEntry {
     Syscall {
         name: String,
         return_kind: String,
+        #[serde(default)]
         return_value: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        return_type: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        return_fields: Vec<SyscallField>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         args: Vec<SyscallArg>,
     },
@@ -176,6 +194,174 @@ pub fn eth_address_20_bytes(text: &str) -> Result<String> {
 pub struct SyscallArg {
     pub name: String,
     pub value: String,
+}
+
+/// One field of a struct-valued [`TraceEntry::Syscall`] return: its name,
+/// its scalar kind (`address`, `u64`, `u128`, `bool`, `felt252`) and its
+/// value as the trace JSON carries it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyscallField {
+    pub name: String,
+    pub kind: String,
+    pub value: String,
+}
+
+/// A syscall return value parsed from its declared kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SyscallValue {
+    /// `0x` plus 64 hex digits.
+    Address(String),
+    U64(u64),
+    U128(u128),
+    Bool(bool),
+    Felt(String),
+    /// An unrecognised kind: kept as its text.
+    Other(String),
+    Struct {
+        type_name: String,
+        field_names: Vec<String>,
+        fields: Vec<SyscallValue>,
+    },
+}
+
+/// Parse a decimal or `0x` hex unsigned integer.
+fn parse_unsigned(value: &str) -> Option<u128> {
+    match value.strip_prefix("0x") {
+        Some(hex) => u128::from_str_radix(hex, 16).ok(),
+        None => value.parse::<u128>().ok(),
+    }
+}
+
+/// Parse one scalar syscall value of `kind`.  The error is the reason,
+/// without the syscall context.
+fn parse_syscall_scalar(kind: &str, value: &str) -> std::result::Result<SyscallValue, String> {
+    let not = |what: &str| format!("{value:?} is not {what}");
+    match kind {
+        "address" => {
+            let bare = value.strip_prefix("0x").unwrap_or(value);
+            if bare.is_empty() || bare.len() > 64 || !bare.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(not("an address"));
+            }
+            Ok(SyscallValue::Address(format!(
+                "0x{:0>64}",
+                bare.to_ascii_lowercase()
+            )))
+        }
+        "u64" => parse_unsigned(value)
+            .and_then(|v| u64::try_from(v).ok())
+            .map(SyscallValue::U64)
+            .ok_or_else(|| not("a u64")),
+        "u128" => parse_unsigned(value)
+            .map(SyscallValue::U128)
+            .ok_or_else(|| not("a u128")),
+        "bool" => match value.to_ascii_lowercase().as_str() {
+            "true" | "1" => Ok(SyscallValue::Bool(true)),
+            "false" | "0" => Ok(SyscallValue::Bool(false)),
+            _ => Err(not("a bool")),
+        },
+        "felt252" => Ok(SyscallValue::Felt(value.to_string())),
+        _ => Ok(SyscallValue::Other(value.to_string())),
+    }
+}
+
+/// Parse the return value of a [`TraceEntry::Syscall`]; any other entry
+/// is an error (callers pass syscalls only).
+fn parse_syscall_return(entry: &TraceEntry) -> Result<SyscallValue> {
+    let TraceEntry::Syscall {
+        name,
+        return_kind,
+        return_value,
+        return_type,
+        return_fields,
+        ..
+    } = entry
+    else {
+        return Err(eyre!("not a syscall entry: {entry:?}"));
+    };
+    if return_kind != "struct" {
+        return parse_syscall_scalar(return_kind, return_value)
+            .map_err(|reason| eyre!("syscall {name}: {reason}"));
+    }
+    if return_type.is_empty() || return_fields.is_empty() {
+        return Err(eyre!(
+            "syscall {name}: a struct return needs a return_type and return_fields"
+        ));
+    }
+    let fields = return_fields
+        .iter()
+        .map(|f| {
+            parse_syscall_scalar(&f.kind, &f.value)
+                .map_err(|reason| eyre!("syscall {name}: field {}: {reason}", f.name))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(SyscallValue::Struct {
+        type_name: return_type.clone(),
+        field_names: return_fields.iter().map(|f| f.name.clone()).collect(),
+        fields,
+    })
+}
+
+/// An unsigned integer as `ValueRecord::Int` when it fits in an `i64`,
+/// else as a `ValueRecord::BigInt` (big-endian magnitude).
+fn unsigned_record(v: u128, type_id: codetracer_trace_types::TypeId) -> ValueRecord {
+    match i64::try_from(v) {
+        Ok(i) => ValueRecord::Int { i, type_id },
+        Err(_) => {
+            let bytes = v.to_be_bytes();
+            let first = bytes
+                .iter()
+                .position(|&b| b != 0)
+                .unwrap_or(bytes.len() - 1);
+            ValueRecord::BigInt {
+                b: bytes[first..].to_vec(),
+                negative: false,
+                type_id,
+            }
+        }
+    }
+}
+
+/// Write the type of a parsed syscall value and build its `ValueRecord`.
+/// A struct's field types are registered before the struct's own type.
+fn syscall_value_record(
+    writer: &mut dyn TraceWriter,
+    value: &SyscallValue,
+    str_type_id: codetracer_trace_types::TypeId,
+) -> ValueRecord {
+    match value {
+        SyscallValue::Address(r) => ValueRecord::Raw {
+            r: r.clone(),
+            type_id: TraceWriter::ensure_type_id(writer, TypeKind::Raw, "Address"),
+        },
+        SyscallValue::U64(v) => unsigned_record(
+            u128::from(*v),
+            TraceWriter::ensure_type_id(writer, TypeKind::Int, "u64"),
+        ),
+        SyscallValue::U128(v) => unsigned_record(
+            *v,
+            TraceWriter::ensure_type_id(writer, TypeKind::Int, "u128"),
+        ),
+        SyscallValue::Bool(b) => ValueRecord::Bool {
+            b: *b,
+            type_id: TraceWriter::ensure_type_id(writer, TypeKind::Bool, "bool"),
+        },
+        SyscallValue::Felt(text) | SyscallValue::Other(text) => str_value(text, str_type_id),
+        SyscallValue::Struct {
+            type_name,
+            field_names,
+            fields,
+        } => {
+            let field_values = fields
+                .iter()
+                .map(|f| syscall_value_record(writer, f, str_type_id))
+                .collect();
+            let lang_type = format!("{type_name}{{{}}}", field_names.join(","));
+            ValueRecord::Struct {
+                field_values,
+                type_id: TraceWriter::ensure_type_id(writer, TypeKind::Struct, &lang_type),
+            }
+        }
+    }
 }
 
 /// Top-level structure of an snforge trace file produced by
@@ -358,6 +544,7 @@ pub fn convert_snforge_trace(entries: &[TraceEntry]) -> Vec<TraceEvent> {
                 return_kind,
                 return_value,
                 args,
+                ..
             } => {
                 // Mirror the contract_call / storage_* shape: emit a
                 // Step + Call + Variable(return) + Return triple.  The
@@ -426,12 +613,19 @@ pub fn write_starknet_trace(
     entries: &[TraceEntry],
     out_dir: &Path,
 ) -> Result<()> {
-    // Refuse a trace whose L1 messages do not go to an Ethereum address
+    // Refuse a trace whose L1 messages do not go to an Ethereum address,
+    // or whose syscall returns do not parse as their declared kinds,
     // before any output is created, so a bad trace leaves no partial
     // recording behind.
     for entry in entries {
-        if let TraceEntry::L1Message { to_address, .. } = entry {
-            eth_address_20_bytes(to_address)?;
+        match entry {
+            TraceEntry::L1Message { to_address, .. } => {
+                eth_address_20_bytes(to_address)?;
+            }
+            TraceEntry::Syscall { .. } => {
+                parse_syscall_return(entry)?;
+            }
+            _ => {}
         }
     }
 
@@ -679,12 +873,7 @@ pub fn write_starknet_trace(
                     &content,
                 );
             }
-            TraceEntry::Syscall {
-                name,
-                return_kind,
-                return_value,
-                args,
-            } => {
+            TraceEntry::Syscall { name, args, .. } => {
                 // M10 round-3: each syscall surfaces as a Call/Return
                 // pair named `<contract>::<syscall_name>` (the
                 // contract-address prefix matches the storage_read /
@@ -707,9 +896,13 @@ pub fn write_starknet_trace(
                 //     `"1"` / `"0"`.  Used by signature-verification
                 //     syscalls (e.g. `check_ecdsa_signature`) whose
                 //     return is a pure boolean.
+                //   * `"u128"`, `"felt252"`, `"struct"` — see
+                //     [`TraceEntry::Syscall`].
                 //
                 // Anything else falls back to a `ValueRecord::String`
-                // so the trace stays self-describing.
+                // so the trace stays self-describing.  A value that does
+                // not parse as its declared kind was refused before the
+                // writer was created.
                 // FU-Column-Aware-Nav-Cairo: synthetic per-entry line
                 // counter — no source column to surface.  `None` keeps
                 // the wire-side column field absent on this step while
@@ -739,49 +932,9 @@ pub fn write_starknet_trace(
                     );
                 }
                 TraceWriter::register_call(&mut *writer, fn_id, vec![]);
-                let return_record = match return_kind.as_str() {
-                    "address" => {
-                        // Pad the hex string to 64 chars (32 bytes) so
-                        // consumers always see the canonical
-                        // 256-bit-wide raw form regardless of leading
-                        // zeros in the input JSON.
-                        let bare = return_value.strip_prefix("0x").unwrap_or(return_value);
-                        let padded = format!("0x{:0>64}", bare);
-                        let raw_id =
-                            TraceWriter::ensure_type_id(&mut *writer, TypeKind::Raw, "Address");
-                        ValueRecord::Raw {
-                            r: padded,
-                            type_id: raw_id,
-                        }
-                    }
-                    "u64" => {
-                        let int_id =
-                            TraceWriter::ensure_type_id(&mut *writer, TypeKind::Int, "u64");
-                        let parsed = if let Some(hex) = return_value.strip_prefix("0x") {
-                            i64::from_str_radix(hex, 16).unwrap_or(0)
-                        } else {
-                            return_value.parse::<i64>().unwrap_or(0)
-                        };
-                        ValueRecord::Int {
-                            i: parsed,
-                            type_id: int_id,
-                        }
-                    }
-                    "bool" => {
-                        let bool_id =
-                            TraceWriter::ensure_type_id(&mut *writer, TypeKind::Bool, "bool");
-                        // Accept `"true"` / `"false"` (case-insensitive)
-                        // and `"1"` / `"0"`.  Anything else parses as
-                        // false — the JSON producer is expected to use
-                        // one of the canonical forms.
-                        let b = matches!(return_value.to_ascii_lowercase().as_str(), "true" | "1");
-                        ValueRecord::Bool {
-                            b,
-                            type_id: bool_id,
-                        }
-                    }
-                    _ => str_value(return_value, str_type_id),
-                };
+                // Validated before the writer was created.
+                let parsed = parse_syscall_return(entry)?;
+                let return_record = syscall_value_record(&mut *writer, &parsed, str_type_id);
                 TraceWriter::register_return(&mut *writer, return_record);
             }
             TraceEntry::Event {
@@ -1824,6 +1977,63 @@ mod tests {
                 },
                 TraceEvent::Return,
             ]
+        );
+    }
+
+    #[test]
+    fn test_unsigned_record_switches_to_bigint_past_i64() {
+        let t = codetracer_trace_types::TypeId(7);
+        assert_eq!(unsigned_record(5, t), ValueRecord::Int { i: 5, type_id: t });
+        assert_eq!(
+            unsigned_record(i64::MAX as u128, t),
+            ValueRecord::Int {
+                i: i64::MAX,
+                type_id: t
+            }
+        );
+        assert_eq!(
+            unsigned_record(i64::MAX as u128 + 1, t),
+            ValueRecord::BigInt {
+                b: vec![0x80, 0, 0, 0, 0, 0, 0, 0],
+                negative: false,
+                type_id: t
+            }
+        );
+        assert_eq!(
+            unsigned_record(u128::MAX, t),
+            ValueRecord::BigInt {
+                b: vec![0xff; 16],
+                negative: false,
+                type_id: t
+            }
+        );
+    }
+
+    #[test]
+    fn test_parse_syscall_scalar_kinds() {
+        assert_eq!(
+            parse_syscall_scalar("u64", "0x10"),
+            Ok(SyscallValue::U64(16))
+        );
+        assert_eq!(
+            parse_syscall_scalar("u64", "18446744073709551616"),
+            Err("\"18446744073709551616\" is not a u64".to_string())
+        );
+        assert_eq!(
+            parse_syscall_scalar("address", "0xABC"),
+            Ok(SyscallValue::Address(format!("0x{:0>64}", "abc")))
+        );
+        assert_eq!(
+            parse_syscall_scalar("address", "0xg"),
+            Err("\"0xg\" is not an address".to_string())
+        );
+        assert_eq!(
+            parse_syscall_scalar("bool", "FALSE"),
+            Ok(SyscallValue::Bool(false))
+        );
+        assert_eq!(
+            parse_syscall_scalar("weird", "x"),
+            Ok(SyscallValue::Other("x".to_string()))
         );
     }
 

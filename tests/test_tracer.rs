@@ -4409,8 +4409,8 @@ fn test_syscalls_test_via_ct_print_full() {
     let entries = codetracer_cairo_recorder::starknet::parse_snforge_trace(&trace_path)
         .expect("parse syscalls_test snforge trace");
 
-    // Sanity-check the parsed entry shape — three syscall entries.
-    assert_eq!(entries.len(), 3, "expected 3 entries; got {entries:?}");
+    // Sanity-check the parsed entry shape — five syscall entries.
+    assert_eq!(entries.len(), 5, "expected 5 entries; got {entries:?}");
 
     codetracer_cairo_recorder::starknet::write_starknet_trace(&trace_path, &entries, &out_dir)
         .expect("write_starknet_trace should succeed");
@@ -4454,19 +4454,21 @@ fn test_syscalls_test_via_ct_print_full() {
             "0xfeed::get_caller_address",
             "0xfeed::get_block_timestamp",
             "0xfeed::get_contract_address",
+            "0xfeed::get_block_info",
+            "0xfeed::get_tx_info",
         ]
     );
 
     // ----- counts ----------------------------------------------------
-    // 3 syscalls → 3 call frames (one per entry) + 3 register_step
-    // (one per entry) + the implicit `start()` step at line 1 = 4
+    // 5 syscalls → 5 call frames (one per entry) + 5 register_step
+    // (one per entry) + the implicit `start()` step at line 1 = 6
     // step events.  Syscalls don't emit io_events.
     let counts = &doc["counts"];
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(counts["calls"].as_u64(), Some(4), "calls; counts={counts}");
-    assert_eq!(counts["steps"].as_u64(), Some(4), "steps; counts={counts}");
+    assert_eq!(counts["calls"].as_u64(), Some(6), "calls; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(6), "steps; counts={counts}");
     assert_eq!(
         counts["io_events"].as_u64(),
         Some(0),
@@ -4474,11 +4476,11 @@ fn test_syscalls_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 4 steps + 4 call_entry + 4 call_exit = 12 events.
+    // 6 steps + 6 call_entry + 6 call_exit = 18 events.
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 12, "events.len()");
+    assert_eq!(events.len(), 18, "events.len()");
 
     // ----- Type table ------------------------------------------------
     // felt252 (the shared snforge str carrier), Address (the
@@ -4497,7 +4499,19 @@ fn test_syscalls_test_via_ct_print_full() {
     // "A placeholder that looks like data"; §"What this asks of a
     // conformance suite" #4 "Refuse rather than default").  The table is
     // exactly the types the recorder registered.
-    assert_eq!(types, vec!["felt252", "Address", "u64"]);
+    // The block / tx info structs add their own `Name{fields}` struct
+    // types, and `max_fee` adds `u128`.
+    assert_eq!(
+        types,
+        vec![
+            "felt252",
+            "Address",
+            "u64",
+            "BlockInfo{block_number,block_timestamp,sequencer_address}",
+            "u128",
+            "TxInfo{version,account_contract_address,max_fee,transaction_hash,chain_id,nonce}",
+        ]
+    );
 
     // ----- Per-syscall return-value shape ----------------------------
     // Strict pin: each call_exit carries the syscall's return value
@@ -4515,7 +4529,7 @@ fn test_syscalls_test_via_ct_print_full() {
             )
         })
         .collect();
-    assert_eq!(exit_returns.len(), 4, "expected 4 call_exit events");
+    assert_eq!(exit_returns.len(), 6, "expected 6 call_exit events");
     assert_eq!(exit_returns[0].0, "0xfeed::get_caller_address");
     assert_eq!(exit_returns[0].1["kind"].as_str(), Some("Raw"));
     assert_eq!(
@@ -4538,8 +4552,15 @@ fn test_syscalls_test_via_ct_print_full() {
     // `<toplevel>` at depth 0 with no arguments, so it has no value to
     // return (trace-events.md, "Recorder Integration — Starting a
     // Recording").
-    assert_eq!(exit_returns[3].0, "<toplevel>");
-    assert_eq!(exit_returns[3].1["kind"].as_str(), Some("Void"));
+    // The struct-valued returns are pinned field by field in
+    // `test_syscalls_test_starknet_syscalls_typed`.
+    assert_eq!(exit_returns[3].0, "0xfeed::get_block_info");
+    assert_eq!(exit_returns[3].1["kind"].as_str(), Some("Struct"));
+    assert_eq!(exit_returns[4].0, "0xfeed::get_tx_info");
+    assert_eq!(exit_returns[4].1["kind"].as_str(), Some("Struct"));
+
+    assert_eq!(exit_returns[5].0, "<toplevel>");
+    assert_eq!(exit_returns[5].1["kind"].as_str(), Some("Void"));
 }
 
 // ===========================================================================
@@ -6911,4 +6932,171 @@ fn test_ecdsa_test_signature_verify_recorded() {
             ),
         ]
     );
+}
+
+/// Every syscall in `syscalls_test_trace.json` surfaces as a Call/Return
+/// pair named `<contract>::<syscall>` whose return value is typed:
+/// addresses as the 32-byte `Address` raw form, the timestamp as `u64`,
+/// and `get_block_info` / `get_tx_info` as `ValueRecord::Struct`s of
+/// type `BlockInfo{...}` / `TxInfo{...}` (the field names, in order)
+/// whose fields carry their own types (`u64`, `u128`, `Address`, and
+/// `felt252` for the felt fields).
+#[test]
+fn test_syscalls_test_starknet_syscalls_typed() {
+    let ct_print = require_ct_print("test_syscalls_test_starknet_syscalls_typed");
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp_dir.path().join("traces");
+    let trace_path = starknet_test_dir().join("syscalls_test_trace.json");
+    let entries = codetracer_cairo_recorder::starknet::parse_snforge_trace(&trace_path)
+        .expect("parse syscalls_test snforge trace");
+    codetracer_cairo_recorder::starknet::write_starknet_trace(&trace_path, &entries, &out_dir)
+        .expect("write_starknet_trace should succeed");
+    let ct_files = ct_files_in(&out_dir);
+    assert_eq!(
+        ct_files.len(),
+        1,
+        "expected one .ct container in {out_dir:?}"
+    );
+    let output = Command::new(&ct_print)
+        .args(["--full", "--strip-paths"])
+        .arg(&ct_files[0])
+        .output()
+        .expect("failed to run ct-print --full");
+    assert!(
+        output.status.success(),
+        "ct-print --full should succeed; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let doc: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("ct-print --full JSON");
+    let types: Vec<String> = doc["types"]
+        .as_array()
+        .expect("types array")
+        .iter()
+        .map(|v| v.as_str().expect("type name").to_string())
+        .collect();
+
+    // Render a value as `<type>:<payload>`, recursing into structs, so one
+    // string pins kind, type and value together.
+    fn render(v: &serde_json::Value, types: &[String]) -> String {
+        let ty = &types[v["type_id"].as_u64().expect("type_id") as usize];
+        match v["kind"].as_str().expect("kind") {
+            "Raw" => format!("{ty}:raw {}", v["r"].as_str().expect("r")),
+            "Int" => format!("{ty}:int {}", v["i"].as_i64().expect("i")),
+            "String" => format!("{ty}:str {}", v["text"].as_str().expect("text")),
+            "Struct" => {
+                let fields: Vec<String> = v["field_values"]
+                    .as_array()
+                    .expect("field_values")
+                    .iter()
+                    .map(|f| render(f, types))
+                    .collect();
+                format!("{ty}:struct [{}]", fields.join(", "))
+            }
+            other => panic!("unexpected syscall return kind {other}: {v}"),
+        }
+    }
+
+    let returns: Vec<(String, String)> = doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == "call_exit" && e["function"] != "<toplevel>")
+        .map(|e| {
+            (
+                e["function"].as_str().expect("function").to_string(),
+                render(&e["return_value"], &types),
+            )
+        })
+        .collect();
+    let pair = |f: &str, r: &str| (f.to_string(), r.to_string());
+    assert_eq!(
+        returns,
+        vec![
+            pair(
+                "0xfeed::get_caller_address",
+                "Address:raw 0x00000000000000000000000000000000000000000000000000000000deadbeef"
+            ),
+            pair("0xfeed::get_block_timestamp", "u64:int 1700000000"),
+            pair(
+                "0xfeed::get_contract_address",
+                "Address:raw 0x00000000000000000000000000000000000000000000000000000000feedface"
+            ),
+            pair(
+                "0xfeed::get_block_info",
+                "BlockInfo{block_number,block_timestamp,sequencer_address}:struct [\
+                 u64:int 812345, \
+                 u64:int 1700000000, \
+                 Address:raw 0x01176a1bd84444c89232ec27754698e5d2e7e1a7f1539f12027f28b23ec9f3d8]"
+            ),
+            pair(
+                "0xfeed::get_tx_info",
+                "TxInfo{version,account_contract_address,max_fee,transaction_hash,chain_id,nonce}\
+                 :struct [\
+                 felt252:str 0x1, \
+                 Address:raw 0x00000000000000000000000000000000000000000000000000000000deadbeef, \
+                 u128:int 1000000000000000, \
+                 felt252:str 0x2f8f9d3e1c6b8a4e2d7c5b3a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2, \
+                 felt252:str 0x534e5f4d41494e, \
+                 felt252:str 0x3]"
+            ),
+        ]
+    );
+}
+
+/// A syscall return whose value does not parse as its declared kind
+/// (or a struct return without a type name or fields) is refused before
+/// any output is written, instead of being recorded as a made-up value.
+#[test]
+fn test_syscalls_test_rejects_unparseable_return_values() {
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let cases = [
+        (
+            serde_json::json!({"type": "syscall", "name": "get_block_timestamp",
+                "return_kind": "u64", "return_value": "soon"}),
+            "syscall get_block_timestamp: \"soon\" is not a u64",
+        ),
+        (
+            serde_json::json!({"type": "syscall", "name": "get_block_info",
+                "return_kind": "struct", "return_type": "BlockInfo",
+                "return_fields": [{"name": "block_number", "kind": "u64", "value": "-1"}]}),
+            "syscall get_block_info: field block_number: \"-1\" is not a u64",
+        ),
+        (
+            serde_json::json!({"type": "syscall", "name": "get_tx_info",
+                "return_kind": "struct", "return_type": "TxInfo",
+                "return_fields": [{"name": "max_fee", "kind": "u128",
+                    "value": "0x1000000000000000000000000000000000"}]}),
+            "syscall get_tx_info: field max_fee: \"0x1000000000000000000000000000000000\" is not a u128",
+        ),
+        (
+            serde_json::json!({"type": "syscall", "name": "get_block_info",
+                "return_kind": "struct", "return_value": ""}),
+            "syscall get_block_info: a struct return needs a return_type and return_fields",
+        ),
+        (
+            serde_json::json!({"type": "syscall", "name": "check_ecdsa_signature",
+                "return_kind": "bool", "return_value": "yes"}),
+            "syscall check_ecdsa_signature: \"yes\" is not a bool",
+        ),
+    ];
+    for (i, (entry, expected)) in cases.into_iter().enumerate() {
+        let trace_path = tmp_dir.path().join(format!("trace{i}.json"));
+        let json = serde_json::json!({"contract_address": "0xfeed", "entries": [entry]});
+        std::fs::write(&trace_path, json.to_string()).unwrap();
+        let entries = codetracer_cairo_recorder::starknet::parse_snforge_trace(&trace_path)
+            .expect("the syscall entry parses");
+        let out_dir = tmp_dir.path().join(format!("traces{i}"));
+        let err = codetracer_cairo_recorder::starknet::write_starknet_trace(
+            &trace_path,
+            &entries,
+            &out_dir,
+        )
+        .expect_err(expected);
+        assert_eq!(format!("{err:#}"), expected);
+        assert!(
+            !out_dir.exists(),
+            "a refused trace must leave no output: {out_dir:?}"
+        );
+    }
 }

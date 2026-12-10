@@ -19,6 +19,67 @@
       "name": "get_contract_address",
       "return_kind": "address",
       "return_value": "0x00000000000000000000000000000000000000000000000000000000feedface"
+    },
+    {
+      "type": "syscall",
+      "name": "get_block_info",
+      "return_kind": "struct",
+      "return_type": "BlockInfo",
+      "return_fields": [
+        {
+          "name": "block_number",
+          "kind": "u64",
+          "value": "812345"
+        },
+        {
+          "name": "block_timestamp",
+          "kind": "u64",
+          "value": "1700000000"
+        },
+        {
+          "name": "sequencer_address",
+          "kind": "address",
+          "value": "0x1176a1bd84444c89232ec27754698e5d2e7e1a7f1539f12027f28b23ec9f3d8"
+        }
+      ]
+    },
+    {
+      "type": "syscall",
+      "name": "get_tx_info",
+      "return_kind": "struct",
+      "return_type": "TxInfo",
+      "return_fields": [
+        {
+          "name": "version",
+          "kind": "felt252",
+          "value": "0x1"
+        },
+        {
+          "name": "account_contract_address",
+          "kind": "address",
+          "value": "0xdeadbeef"
+        },
+        {
+          "name": "max_fee",
+          "kind": "u128",
+          "value": "1000000000000000"
+        },
+        {
+          "name": "transaction_hash",
+          "kind": "felt252",
+          "value": "0x2f8f9d3e1c6b8a4e2d7c5b3a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2"
+        },
+        {
+          "name": "chain_id",
+          "kind": "felt252",
+          "value": "0x534e5f4d41494e"
+        },
+        {
+          "name": "nonce",
+          "kind": "felt252",
+          "value": "0x3"
+        }
+      ]
     }
   ]
 }
