@@ -8556,3 +8556,105 @@ fn test_interface_dispatcher_test_library_call_keeps_caller_context() {
         ]
     );
 }
+
+/// `self.emit(TransferEvent { from, to, amount })` with `#[key] from`:
+/// the event is a `StarknetEvent` io_event whose text keeps keys and data
+/// apart, and whose metadata carries the typed payload, read with the
+/// event's entry from the contract class ABI: each member's name, type,
+/// and whether it is a `#[key]`.
+#[test]
+fn test_event_test_starknet_event_io_event_with_keys() {
+    let doc = starknet_full_dump(
+        "test_event_test_starknet_event_io_event_with_keys",
+        "event_test_trace.json",
+    );
+    let io: Vec<(&str, &str, &str)> = doc["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter(|e| e["kind"] == "io")
+        .map(|e| {
+            (
+                e["io_kind"].as_str().expect("io_kind"),
+                e["metadata"].as_str().expect("metadata"),
+                e["text"].as_str().expect("text"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        io,
+        vec![(
+            "EvmEvent",
+            "StarknetEvent:0xbeef Transfer { #[key] from: ContractAddress = 0xaaa, \
+             to: ContractAddress = 0xbbb, amount: u128 = 100 }",
+            "StarknetEvent:0xbeef keys=[Transfer, 0xaaa] data=[0xbbb, 100]",
+        )]
+    );
+}
+
+/// An event ABI that does not match the event, or that the converter
+/// cannot read one felt per member, is refused rather than guessed at.
+#[test]
+fn test_event_test_rejects_event_abi_mismatch() {
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let member = |name: &str, ty: &str, kind: &str| serde_json::json!({"name": name, "type": ty, "kind": kind});
+    let addr = "core::starknet::contract_address::ContractAddress";
+    let event = |members: Vec<serde_json::Value>, keys: &[&str], data: &[&str]| {
+        serde_json::json!({"type": "event", "contract": "0xbeef", "keys": keys, "data": data,
+            "abi": {"name": "Transfer", "kind": "struct", "members": members}})
+    };
+    let cases = [
+        (
+            event(
+                vec![member("from", addr, "key"), member("to", addr, "data")],
+                &["Transfer"],
+                &["0xbbb"],
+            ),
+            "event Transfer: abi has 1 key members, but the event has 0 keys after its selector",
+        ),
+        (
+            event(
+                vec![member("from", addr, "key"), member("to", addr, "data")],
+                &["Transfer", "0xaaa"],
+                &["0xbbb", "100"],
+            ),
+            "event Transfer: abi has 1 data members, but the event has 2 data felts",
+        ),
+        (
+            event(
+                vec![member("amount", "core::integer::u256", "data")],
+                &["Transfer"],
+                &["0x1", "0x0"],
+            ),
+            "event Transfer: abi member amount: core::integer::u256 is not a one-felt type",
+        ),
+        (
+            event(
+                vec![member("inner", "Inner", "nested")],
+                &["Transfer"],
+                &["0x1"],
+            ),
+            "event Transfer: abi member inner: kind \"nested\" is not key or data",
+        ),
+        (
+            event(vec![member("to", addr, "data")], &["Transfer"], &["oops"]),
+            "event Transfer: data[0]: \"oops\" is not a felt252",
+        ),
+    ];
+    for (i, (entry, expected)) in cases.into_iter().enumerate() {
+        let trace_path = tmp_dir.path().join(format!("trace{i}.json"));
+        let json = serde_json::json!({"contract_address": "0xbeef", "entries": [entry]});
+        std::fs::write(&trace_path, json.to_string()).unwrap();
+        let entries = codetracer_cairo_recorder::starknet::parse_snforge_trace(&trace_path)
+            .expect("the entry parses");
+        let out_dir = tmp_dir.path().join(format!("traces{i}"));
+        let err = codetracer_cairo_recorder::starknet::write_starknet_trace(
+            &trace_path,
+            &entries,
+            &out_dir,
+        )
+        .expect_err(expected);
+        assert_eq!(format!("{err:#}"), expected);
+        assert!(!out_dir.exists(), "a refused trace leaves no output");
+    }
+}

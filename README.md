@@ -52,6 +52,18 @@ codetracer-cairo-recorder trace-starknet <snforge-trace.json> --out-dir <dir>
 Parses the JSON trace output produced by `snforge --save-trace-data` and
 converts it to CodeTracer CTFS.
 
+An `event` entry may carry `abi`, the event's entry from the contract
+class ABI (`{"name", "kind": "struct", "members": [{"name", "type",
+"kind": "key" | "data"}]}`). With it, the event's io_event metadata
+carries the typed payload, for example
+`StarknetEvent:0xbeef Transfer { #[key] from: ContractAddress = 0xaaa, to: ContractAddress = 0xbbb, amount: u128 = 100 }`.
+Only one-felt member types are read. An entry whose ABI does not match
+its keys and data is refused.
+
+A `contract_call` entry for a library call (`LibraryDispatcher`) has a
+`class_hash` in place of `callee`. It is recorded as a call frame named
+`<trait>::<selector>`, with `call_kind` set to `LibraryCall`.
+
 The converter refuses a trace rather than record a value it would have
 to guess at. If any entry has a value that is not of its field's type,
 the command exits non-zero, writes nothing and creates no output

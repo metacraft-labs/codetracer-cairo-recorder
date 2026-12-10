@@ -13,7 +13,16 @@
       "type": "event",
       "contract": "0xbeef",
       "keys": ["Transfer", "0xaaa"],
-      "data": ["0xbbb", "100"]
+      "data": ["0xbbb", "100"],
+      "abi": {
+        "name": "Transfer",
+        "kind": "struct",
+        "members": [
+          {"name": "from", "type": "core::starknet::contract_address::ContractAddress", "kind": "key"},
+          {"name": "to", "type": "core::starknet::contract_address::ContractAddress", "kind": "data"},
+          {"name": "amount", "type": "core::integer::u128", "kind": "data"}
+        ]
+      }
     }
   ]
 }

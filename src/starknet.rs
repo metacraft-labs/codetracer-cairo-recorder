@@ -115,12 +115,16 @@ pub enum TraceEntry {
         new_value: String,
     },
 
-    /// An event emitted by a contract.
+    /// An event emitted by a contract.  `abi` (optional) is the event's
+    /// entry from the contract class ABI; with it, the event's typed
+    /// payload is recorded in the io_event metadata (see [`EventAbi`]).
     #[serde(rename = "event")]
     Event {
         contract: String,
         keys: Vec<String>,
         data: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        abi: Option<EventAbi>,
     },
 
     /// A StarkNet runtime syscall (e.g. `get_caller_address`,
@@ -371,6 +375,14 @@ pub fn validate_snforge_entries(entries: &[TraceEntry]) -> Result<()> {
                     ));
                 }
             }
+            TraceEntry::Event {
+                keys,
+                data,
+                abi: Some(abi),
+                ..
+            } => {
+                event_payload(keys, data, abi)?;
+            }
             TraceEntry::Syscall { name, args, .. } => {
                 if let Some(arg) = args.iter().find(|a| felt_bytes(&a.value).is_none()) {
                     return Err(eyre!(
@@ -497,6 +509,112 @@ fn parse_syscall_scalar(kind: &str, value: &str) -> std::result::Result<SyscallV
         },
         _ => Ok(SyscallValue::Other(value.to_string())),
     }
+}
+
+/// The entry of an event in a contract class ABI (as Scarb writes it in
+/// the contract class JSON), for an event struct: its name and its
+/// members, each a `#[key]` member (`kind: "key"`) or a data member
+/// (`kind: "data"`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EventAbi {
+    pub name: String,
+    pub kind: String,
+    pub members: Vec<EventAbiMember>,
+}
+
+/// One member of an [`EventAbi`]: its name, its Cairo type path
+/// (`core::integer::u128`), and its kind (`key` or `data`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EventAbiMember {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub kind: String,
+}
+
+/// Types that serialize to exactly one felt, by the last segment of
+/// their path.
+const ONE_FELT_TYPES: [&str; 16] = [
+    "felt252",
+    "ContractAddress",
+    "ClassHash",
+    "EthAddress",
+    "StorageAddress",
+    "bool",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "u128",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "i128",
+];
+
+/// Read an event's keys and data with its ABI entry and show the typed
+/// payload: `Transfer { #[key] from: ContractAddress = 0xaaa, to:
+/// ContractAddress = 0xbbb, amount: u128 = 100 }`.  `keys[0]` is the
+/// event's selector; the `#[key]` members take the keys after it in
+/// order, and the data members take `data` in order, one felt each.  An
+/// ABI that does not match the event, or a member that is not one felt
+/// (a `u256`, a nested or flattened event), is refused.
+pub fn event_payload(keys: &[String], data: &[String], abi: &EventAbi) -> Result<String> {
+    let name = &abi.name;
+    if abi.kind != "struct" {
+        return Err(eyre!("event {name}: abi kind {:?} is not struct", abi.kind));
+    }
+    for m in &abi.members {
+        if m.kind != "key" && m.kind != "data" {
+            return Err(eyre!(
+                "event {name}: abi member {}: kind {:?} is not key or data",
+                m.name,
+                m.kind
+            ));
+        }
+        let short = m.ty.rsplit("::").next().unwrap_or(&m.ty);
+        if !ONE_FELT_TYPES.contains(&short) {
+            return Err(eyre!(
+                "event {name}: abi member {}: {} is not a one-felt type",
+                m.name,
+                m.ty
+            ));
+        }
+    }
+    let key_members = abi.members.iter().filter(|m| m.kind == "key").count();
+    let data_members = abi.members.len() - key_members;
+    let event_keys = keys.len().saturating_sub(1);
+    if key_members != event_keys {
+        return Err(eyre!(
+            "event {name}: abi has {key_members} key members, but the event has {event_keys} keys after its selector"
+        ));
+    }
+    if data_members != data.len() {
+        return Err(eyre!(
+            "event {name}: abi has {data_members} data members, but the event has {} data felts",
+            data.len()
+        ));
+    }
+    let mut key_values = keys.iter().enumerate().skip(1);
+    let mut data_values = data.iter().enumerate();
+    let mut fields = Vec::new();
+    for m in &abi.members {
+        let short = m.ty.rsplit("::").next().unwrap_or(&m.ty);
+        let (field, (i, value)) = if m.kind == "key" {
+            ("keys", key_values.next().expect("counted above"))
+        } else {
+            ("data", data_values.next().expect("counted above"))
+        };
+        if felt_bytes(value).is_none() {
+            return Err(eyre!(
+                "event {name}: {field}[{i}]: {value:?} is not a felt252"
+            ));
+        }
+        let key = if m.kind == "key" { "#[key] " } else { "" };
+        fields.push(format!("{key}{}: {short} = {value}", m.name));
+    }
+    Ok(format!("{name} {{ {} }}", fields.join(", ")))
 }
 
 /// The type a syscall `return_kind` names, with its article, as the
@@ -782,6 +900,7 @@ pub fn convert_snforge_trace(entries: &[TraceEntry]) -> Vec<TraceEvent> {
                 contract,
                 keys,
                 data,
+                ..
             } => {
                 events.push(TraceEvent::Step { line });
                 events.push(TraceEvent::Call {
@@ -1250,6 +1369,7 @@ pub fn write_starknet_trace(
                 contract,
                 keys,
                 data,
+                abi,
             } => {
                 // Starknet contract-emitted log events are structured
                 // (keys, data) records — analogous to EVM LOG opcodes.
@@ -1281,9 +1401,16 @@ pub fn write_starknet_trace(
                     Line(line as i64),
                     None,
                 );
-                let metadata = format!("StarknetEvent:{contract}");
+                // With the event's ABI entry, the metadata also carries the
+                // typed payload: `Transfer { #[key] from: ContractAddress =
+                // 0xaaa, ... }`.  The entries were validated up front.
+                let tag = format!("StarknetEvent:{contract}");
+                let metadata = match abi {
+                    Some(abi) => format!("{tag} {}", event_payload(keys, data, abi)?),
+                    None => tag.clone(),
+                };
                 let content = format!(
-                    "{metadata} keys=[{}] data=[{}]",
+                    "{tag} keys=[{}] data=[{}]",
                     keys.join(", "),
                     data.join(", "),
                 );
@@ -2146,6 +2273,7 @@ mod tests {
                 contract: "0x2".to_string(),
                 keys: vec!["BalanceIncreased".to_string()],
                 data: vec!["0x1".to_string(), "42".to_string()],
+                abi: None,
             },
         ]
     }
@@ -2257,6 +2385,7 @@ mod tests {
             contract: "0x2".to_string(),
             keys: vec!["Transfer".to_string()],
             data: vec!["0x1".to_string(), "0x3".to_string(), "100".to_string()],
+            abi: None,
         }];
 
         let events = convert_snforge_trace(&entries);

@@ -253,6 +253,7 @@ fn test_starknet_event_emits_special_event() {
         contract: "0x2".to_string(),
         keys: vec!["BalanceIncreased".to_string()],
         data: vec!["0x1".to_string(), "42".to_string()],
+        abi: None,
     }];
 
     let trace_path = tmp_dir.path().join("synthetic.json");
