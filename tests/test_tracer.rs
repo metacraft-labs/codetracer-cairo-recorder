@@ -6515,6 +6515,45 @@ fn test_l1_messaging_test_message_io_event_recorded() {
     // 5 steps + 5 call_entry + 5 call_exit + 2 io = 17.
     assert_eq!(events.len(), 17, "events.len()");
 
+    // ----- Every event, in order --------------------------------------
+    // Each entry is its own frame (the trace JSON does not nest them):
+    // a message's io_event sits inside its syscall frame, after the
+    // frame's step.
+    let sequence: Vec<String> = events
+        .iter()
+        .map(|e| match e["kind"].as_str().expect("kind") {
+            "io" => format!("io {}", e["io_kind"].as_str().expect("io_kind")),
+            "step" => format!(
+                "step {} {}",
+                e["function"].as_str().expect("function"),
+                e["line"].as_u64().expect("line")
+            ),
+            kind => format!("{kind} {}", e["function"].as_str().expect("function")),
+        })
+        .collect();
+    assert_eq!(
+        sequence,
+        vec![
+            "call_entry <toplevel>",
+            "step <toplevel> 1",
+            "call_entry 0xfeed::withdraw",
+            "step 0xfeed::withdraw 1",
+            "call_exit 0xfeed::withdraw",
+            "call_entry 0xfeed::send_message_to_l1_syscall",
+            "step 0xfeed::send_message_to_l1_syscall 2",
+            "io EvmEvent",
+            "call_exit 0xfeed::send_message_to_l1_syscall",
+            "call_entry 0xfeed::ping",
+            "step 0xfeed::ping 3",
+            "call_exit 0xfeed::ping",
+            "call_entry 0xfeed::send_message_to_l1_syscall",
+            "step 0xfeed::send_message_to_l1_syscall 4",
+            "io EvmEvent",
+            "call_exit 0xfeed::send_message_to_l1_syscall",
+            "call_exit <toplevel>",
+        ]
+    );
+
     // ----- io_events: the tagged L1Message records --------------------
     let io_events: Vec<&serde_json::Value> = events.iter().filter(|e| e["kind"] == "io").collect();
     let io: Vec<(&str, &str, &str)> = io_events
@@ -7628,4 +7667,133 @@ fn test_for_range_edge_test_range_fixed_at_entry() {
     assert_eq!(counts["io_events"].as_u64(), Some(0), "io; counts={counts}");
     assert_eq!(events.len(), 68, "events.len()");
     assert_step_indices_monotonic(&doc);
+}
+
+/// Full-trace golden for `panic_with_felt252_direct_test.cairo`: `compute`
+/// binds `a = 41`, then calls `overflow`, which calls
+/// `panic_with_felt252('OVERFLOW')`.  Every event is pinned in order.
+///
+/// Known deviation, pinned as the recorder behaves today: the step on
+/// line 16 (`a + b`) is recorded after `overflow` exits, although the
+/// panic stops `compute` before that line runs.  The static walk does not
+/// know where the VM stopped.  Dropping that step changes this pin.
+#[test]
+fn test_panic_with_felt252_direct_test_via_ct_print_full() {
+    let Some((doc, source_path)) = record_and_dump_full(
+        "test_panic_with_felt252_direct_test_via_ct_print_full",
+        "panic_with_felt252_direct_test.cairo",
+    ) else {
+        return;
+    };
+    assert_metadata_program_ends_with(&doc, &source_path);
+
+    let paths: Vec<&str> = doc["paths"]
+        .as_array()
+        .expect("paths")
+        .iter()
+        .map(|p| p.as_str().expect("path"))
+        .collect();
+    assert_eq!(paths.len(), 1, "paths: {paths:?}");
+    assert!(
+        paths[0].ends_with("panic_with_felt252_direct_test.cairo"),
+        "paths: {paths:?}"
+    );
+
+    let m = "panic_with_felt252_direct_test::panic_with_felt252_direct_test";
+    let functions: Vec<&str> = doc["functions"]
+        .as_array()
+        .expect("functions array")
+        .iter()
+        .map(|v| v.as_str().expect("function name"))
+        .collect();
+    assert_eq!(
+        functions,
+        vec![
+            "<toplevel>".to_string(),
+            format!("{m}::main"),
+            format!("{m}::compute"),
+            format!("{m}::overflow"),
+        ]
+    );
+    assert_eq!(doc["types"], serde_json::json!(["felt252"]));
+
+    let counts = &doc["counts"];
+    assert_eq!(counts["steps"].as_u64(), Some(9), "steps; counts={counts}");
+    assert_eq!(counts["calls"].as_u64(), Some(4), "calls; counts={counts}");
+    assert_eq!(counts["io_events"].as_u64(), Some(1), "io; counts={counts}");
+    let events = doc["events"].as_array().expect("events array");
+    // 9 steps + 4 call_entry + 4 call_exit + 1 io = 18.
+    assert_eq!(events.len(), 18, "events.len()");
+    assert_step_indices_monotonic(&doc);
+
+    let sequence: Vec<String> = events
+        .iter()
+        .map(|e| {
+            let function = e["function"]
+                .as_str()
+                .map(|f| f.rsplit("::").next().expect("name"));
+            match e["kind"].as_str().expect("kind") {
+                "step" => {
+                    let vars: Vec<String> = e["vars"]
+                        .as_array()
+                        .expect("vars")
+                        .iter()
+                        .map(|v| {
+                            format!(
+                                "{}={}:{}:{}",
+                                v["varname"].as_str().expect("varname"),
+                                v["value"]["kind"].as_str().expect("kind"),
+                                v["type_name"].as_str().expect("type_name"),
+                                v["value"]["i"].as_i64().expect("i")
+                            )
+                        })
+                        .collect();
+                    format!(
+                        "step {} {} [{}]",
+                        function.expect("step function"),
+                        e["line"].as_u64().expect("line"),
+                        vars.join(", ")
+                    )
+                }
+                "call_entry" => format!("call {}", function.expect("call function")),
+                "call_exit" => format!(
+                    "exit {} {}",
+                    function.expect("exit function"),
+                    e["return_value"]["kind"].as_str().expect("return kind")
+                ),
+                "io" => format!(
+                    "io {} {} {}",
+                    e["io_kind"].as_str().expect("io_kind"),
+                    e["metadata"].as_str().expect("metadata"),
+                    e["text"].as_str().expect("text")
+                ),
+                other => panic!("unexpected event kind {other}"),
+            }
+        })
+        .collect();
+    assert_eq!(
+        sequence,
+        vec![
+            "call <toplevel>",
+            "step <toplevel> 1 []",
+            "call main",
+            "step main 19 []",
+            "step main 20 []",
+            "call compute",
+            "step compute 13 []",
+            "step compute 14 [a=Int:felt252:41]",
+            "step compute 15 []",
+            "call overflow",
+            "step overflow 9 []",
+            "step overflow 10 []",
+            "exit overflow Void",
+            // The known deviation: line 16 does not run.
+            "step compute 16 []",
+            "io Error CairoPanic Cairo program panicked with 1 value(s): \
+             [5716832996662464343] message=\"OVERFLOW\"",
+            "exit compute Void",
+            "exit main Void",
+            "exit <toplevel> Void",
+        ]
+    );
 }
