@@ -1011,7 +1011,9 @@ impl CairoTracer {
     /// false so the trace surfaces the exit decision (matching how a
     /// human-driven step would land on the `while` keyword one last
     /// time before falling through).  That trailing step never
-    /// emits variable updates.
+    /// emits variable updates.  For a `loop` with a leading
+    /// `if <stop> { break ...; }` guard, the last pass also steps the
+    /// body lines up to and including the guard that breaks.
     ///
     /// A safety cap (`MAX_ITERS = 1_000`) bounds the simulator so a
     /// pathological condition (e.g. `while i < 3 { /* no update */ }`)
@@ -1025,28 +1027,52 @@ impl CairoTracer {
         felt_type_id: codetracer_trace_types::TypeId,
     ) -> bool {
         const MAX_ITERS: u32 = 1_000;
-        // First, probe the initial condition.  If it doesn't evaluate
-        // — typically because the loop's bound is a function parameter
-        // we don't (yet) propagate — give up entirely so the caller
-        // can fall back to the static one-step-per-line walk.  This
-        // keeps the per-fixture step counts stable for fixtures whose
-        // bounds aren't recorder-known.
-        if let Some(fv) = &wl.for_var {
-            match eval_expr(&fv.start, env) {
-                Some(start) => {
-                    env.insert(fv.name.clone(), start);
+        // A `for` loop fixes its range when it starts: evaluate both
+        // bounds once and count against the end's value.  Its variable
+        // lives only for the loop, so an outer binding of the same name
+        // is put back once the loop is done (or declined).
+        let mut outer_binding: Option<(String, Option<i64>)> = None;
+        let mut for_type_id = felt_type_id;
+        let condition = match &wl.for_var {
+            Some(fv) => {
+                let (Some(start), Some(end)) = (eval_expr(&fv.start, env), eval_expr(&fv.end, env))
+                else {
+                    return false;
+                };
+                outer_binding = Some((fv.name.clone(), env.get(&fv.name).copied()));
+                env.insert(fv.name.clone(), start);
+                if let Some(kind) = fv.int_kind {
+                    for_type_id = self.ensure_typed_int_type_id(kind);
                 }
-                None => return false,
+                let op = if fv.inclusive { BinOp::Le } else { BinOp::Lt };
+                Expr::Bin(
+                    op,
+                    Box::new(Expr::Var(fv.name.clone())),
+                    Box::new(Expr::Lit(end)),
+                )
             }
-        }
-        if eval_expr(&wl.condition, env).is_none() {
+            None => wl.condition.clone(),
+        };
+        let restore_outer = |env: &mut std::collections::HashMap<String, i64>| {
+            if let Some((name, previous)) = &outer_binding {
+                match previous {
+                    Some(value) => env.insert(name.clone(), *value),
+                    None => env.remove(name),
+                };
+            }
+        };
+        // Probe the initial condition.  If it doesn't evaluate —
+        // typically because the loop's bound is a function parameter we
+        // don't (yet) propagate — give up entirely so the caller can fall
+        // back to the static one-step-per-line walk.  This keeps the
+        // per-fixture step counts stable for fixtures whose bounds
+        // aren't recorder-known.
+        if eval_expr(&condition, env).is_none() {
+            restore_outer(env);
             return false;
         }
         let mut iters = 0u32;
-        while let Some(cond) = eval_expr(&wl.condition, env) {
-            if cond == 0 && wl.skip_trailing_header {
-                break;
-            }
+        while let Some(cond) = eval_expr(&condition, env) {
             // Header step (re-emitted each iteration so consumers can
             // count loop iterations from the trace alone).  Column is
             // `None` here: the simulator doesn't carry the original
@@ -1060,15 +1086,34 @@ impl CairoTracer {
                 None,
             );
             if cond == 0 {
+                // A `loop` whose guard holds still runs the body up to
+                // the guard, which breaks.
+                if let Some(guard) = wl.break_guard {
+                    for offset in 0..=guard {
+                        TraceWriter::register_step_with_column(
+                            &mut *self.writer,
+                            source_path,
+                            Line((wl.body_start_line + offset as u32) as i64),
+                            None,
+                        );
+                    }
+                }
                 break;
             }
-            // A `for` loop binds its variable for this pass.
+            // A `for` loop binds its variable for this pass (`_` binds
+            // nothing).
             if let Some(fv) = &wl.for_var {
-                let value = ValueRecord::Int {
-                    i: env[&fv.name],
-                    type_id: felt_type_id,
-                };
-                TraceWriter::register_variable_with_full_value(&mut *self.writer, &fv.name, value);
+                if fv.name != "_" {
+                    let value = ValueRecord::Int {
+                        i: env[&fv.name],
+                        type_id: for_type_id,
+                    };
+                    TraceWriter::register_variable_with_full_value(
+                        &mut *self.writer,
+                        &fv.name,
+                        value,
+                    );
+                }
             }
             // Body — one step per line + variable update for parsed
             // assignments.  We emit a step for *every* body line in
@@ -1102,8 +1147,22 @@ impl CairoTracer {
                 }
             }
             if let Some(fv) = &wl.for_var {
-                let next = env[&fv.name] + 1;
-                env.insert(fv.name.clone(), next);
+                match env[&fv.name].checked_add(1) {
+                    Some(next) => {
+                        env.insert(fv.name.clone(), next);
+                    }
+                    None => {
+                        // The range ended at i64::MAX: no next value, so
+                        // the loop is done after one last header check.
+                        TraceWriter::register_step_with_column(
+                            &mut *self.writer,
+                            source_path,
+                            Line(wl.header_line as i64),
+                            None,
+                        );
+                        break;
+                    }
+                }
             }
             iters += 1;
             if iters >= MAX_ITERS {
@@ -1115,6 +1174,7 @@ impl CairoTracer {
                 break;
             }
         }
+        restore_outer(env);
         true
     }
 
@@ -1446,7 +1506,10 @@ struct WhileLoop {
     body_start_line: u32,
     closing_line: u32,
     condition: Expr,
-    skip_trailing_header: bool,
+    /// `loop { if <stop> { break ...; }; ... }` loops only: the offset in
+    /// `body_statements` of the guard line.  The pass whose guard holds
+    /// steps the header and the body lines up to the guard, then leaves.
+    break_guard: Option<usize>,
     /// `for <var> in <start>..<end>` loops only: the loop variable, set
     /// to `<start>` before the first header check, shown on every header
     /// step that enters the body, and advanced by one after each pass.
@@ -1463,6 +1526,14 @@ struct WhileLoop {
 struct ForVar {
     name: String,
     start: Expr,
+    /// The range's end, evaluated once when the loop starts: Cairo fixes
+    /// the range then, so a body that changes a variable the end names
+    /// does not change the number of passes.
+    end: Expr,
+    inclusive: bool,
+    /// The integer type a typed bound names (`0..5_u32`); `None` for an
+    /// untyped range, whose variable is recorded as felt252.
+    int_kind: Option<TypedIntKind>,
 }
 
 /// One recognised statement inside a `while` body — the simulator's
@@ -2821,7 +2892,7 @@ fn parse_while_loops(lines: &[&str], start: usize, end: usize) -> Vec<WhileLoop>
                 body_start_line: (body_start + 1) as u32,
                 closing_line: (closing + 1) as u32,
                 condition,
-                skip_trailing_header: false,
+                break_guard: None,
                 for_var: None,
                 body_statements,
             });
@@ -2869,7 +2940,7 @@ fn parse_while_loops(lines: &[&str], start: usize, end: usize) -> Vec<WhileLoop>
                         body_start_line: (body_start + 1) as u32,
                         closing_line: (closing + 1) as u32,
                         condition,
-                        skip_trailing_header: false,
+                        break_guard: None,
                         for_var: Some(for_var),
                         body_statements,
                     });
@@ -2909,11 +2980,13 @@ fn parse_while_loops(lines: &[&str], start: usize, end: usize) -> Vec<WhileLoop>
             };
             // Parse leading `if <stop_cond> { break; };` guard into continuation condition.
             let mut loop_cond: Option<Expr> = None;
-            for raw_line in lines.iter().take(body_end + 1).skip(body_start) {
+            let mut guard_offset = 0usize;
+            for (offset, raw_line) in lines.iter().take(body_end + 1).skip(body_start).enumerate() {
                 let lt = raw_line.trim();
                 if lt.is_empty() || lt.starts_with("//") {
                     continue;
                 }
+                guard_offset = offset;
                 if let Some(after_if) = lt.strip_prefix("if ") {
                     if let Some(brace_pos) = after_if.find('{') {
                         let stop_text = after_if[..brace_pos].trim();
@@ -2954,7 +3027,7 @@ fn parse_while_loops(lines: &[&str], start: usize, end: usize) -> Vec<WhileLoop>
                     body_start_line: (body_start + 1) as u32,
                     closing_line: (closing + 1) as u32,
                     condition,
-                    skip_trailing_header: true,
+                    break_guard: Some(guard_offset),
                     for_var: None,
                     body_statements,
                 });
@@ -2987,29 +3060,43 @@ fn parse_for_range_header(header: &str) -> Option<(ForVar, Expr)> {
             (a, b, false)
         }
     };
-    let bound = |text: &str| -> Option<Expr> {
+    // A bound is an expression, or an integer literal with an optional
+    // type suffix; the suffix's integer type (`usize` is Cairo's alias of
+    // `u32`) becomes the loop variable's type.  Ranges over `u256` are
+    // left to the static walk.
+    let bound = |text: &str| -> Option<(Expr, Option<TypedIntKind>)> {
         let text = text.trim();
         let digits = text.chars().take_while(|c| c.is_ascii_digit()).count();
         if digits > 0 {
-            const SUFFIXES: [&str; 13] = [
-                "u8", "u16", "u32", "u64", "u128", "u256", "usize", "i8", "i16", "i32", "i64",
-                "i128", "felt252",
-            ];
             let suffix = text[digits..].trim_start_matches('_');
-            if suffix.is_empty() || SUFFIXES.contains(&suffix) {
-                return text[..digits].parse().ok().map(Expr::Lit);
-            }
+            let kind = match suffix {
+                "" | "felt252" => None,
+                "usize" => Some(TypedIntKind::U32),
+                "u256" => return None,
+                other => match TypedIntKind::from_str(other) {
+                    Some(kind) => Some(kind),
+                    None => return parse_expr(text).map(|e| (e, None)),
+                },
+            };
+            return text[..digits].parse().ok().map(|i| (Expr::Lit(i), kind));
         }
-        parse_expr(text)
+        parse_expr(text).map(|e| (e, None))
     };
-    let start = bound(start_text)?;
-    let end = bound(end_text)?;
+    let (start, start_kind) = bound(start_text)?;
+    let (end, end_kind) = bound(end_text)?;
     let op = if inclusive { BinOp::Le } else { BinOp::Lt };
-    let condition = Expr::Bin(op, Box::new(Expr::Var(name.to_string())), Box::new(end));
+    let condition = Expr::Bin(
+        op,
+        Box::new(Expr::Var(name.to_string())),
+        Box::new(end.clone()),
+    );
     Some((
         ForVar {
             name: name.to_string(),
             start,
+            end,
+            inclusive,
+            int_kind: start_kind.or(end_kind),
         },
         condition,
     ))
@@ -4090,9 +4177,13 @@ fn compute() -> (felt252, felt252, felt252, felt252, felt252) {
             env.insert("i".to_string(), i);
             env
         };
+        let kind = |fv: &ForVar| fv.int_kind.map(|k| k.lang_type());
         let (fv, cond) = parse_for_range_header("for i in 0..5_u32 {").expect("exclusive range");
         assert_eq!(fv.name, "i");
         assert_eq!(eval_expr(&fv.start, &env_with(0)), Some(0));
+        assert_eq!(eval_expr(&fv.end, &env_with(0)), Some(5));
+        assert!(!fv.inclusive);
+        assert_eq!(kind(&fv), Some("u32"));
         assert_eq!(eval_expr(&cond, &env_with(4)), Some(1));
         assert_eq!(eval_expr(&cond, &env_with(5)), Some(0));
 
@@ -4100,11 +4191,25 @@ fn compute() -> (felt252, felt252, felt252, felt252, felt252) {
         assert_eq!(eval_expr(&fv.start, &env_with(0)), Some(2));
         assert_eq!(eval_expr(&cond, &env_with(3)), Some(1));
         assert_eq!(eval_expr(&cond, &env_with(4)), Some(0));
+        assert!(fv.inclusive);
+        assert_eq!(kind(&fv), Some("u8"));
+
+        // The type comes from whichever bound names one; `usize` is `u32`.
+        let (fv, _) = parse_for_range_header("for i in 1_u64..n {").expect("typed start");
+        assert_eq!(kind(&fv), Some("u64"));
+        assert!(matches!(&fv.end, Expr::Var(n) if n == "n"));
+        let (fv, _) = parse_for_range_header("for i in 0..3_usize {").expect("usize");
+        assert_eq!(kind(&fv), Some("u32"));
+        let (fv, _) = parse_for_range_header("for i in 0..n {").expect("untyped");
+        assert_eq!(kind(&fv), None);
+        let (fv, _) = parse_for_range_header("for _ in 0..2_felt252 {").expect("discard");
+        assert_eq!((fv.name.as_str(), kind(&fv)), ("_", None));
 
         // Not a range over integers the simulator can evaluate.
         assert!(parse_for_range_header("for x in items.span() {").is_none());
         assert!(parse_for_range_header("for i in 0..5_banana {").is_none());
         assert!(parse_for_range_header("for (a, b) in 0..5 {").is_none());
+        assert!(parse_for_range_header("for i in 0..5_u256 {").is_none());
     }
 
     #[test]
@@ -4125,7 +4230,7 @@ fn f() -> u32 {
             (wl.header_line, wl.body_start_line, wl.closing_line),
             (3, 4, 5)
         );
-        assert!(!wl.skip_trailing_header);
+        assert_eq!(wl.break_guard, None);
         assert_eq!(wl.for_var.as_ref().map(|f| f.name.as_str()), Some("i"));
         assert_eq!(wl.body_statements.len(), 1);
         assert_eq!(
@@ -4154,7 +4259,7 @@ fn main() -> felt252 {
         assert_eq!(wl.header_line, 4);
         assert_eq!(wl.body_start_line, 5);
         assert_eq!(wl.closing_line, 8);
-        assert!(wl.skip_trailing_header);
+        assert_eq!(wl.break_guard, Some(0));
 
         let mut env = std::collections::HashMap::new();
         env.insert("i".to_string(), 0i64);

@@ -2410,8 +2410,8 @@ fn test_loop_while_for_test_via_ct_print_full() {
     //                          simulator and does not surface)
     //   loop_double (2 iters): same shape with 2 iters → 11
     //   loop_break (4 iters):  fn header(1) + 2 lets(2) + 4 iters
-    //                          × (header + guard + 2 body) = 19 (the
-    //                          guard that breaks is not re-stepped)
+    //                          × (header + guard + 2 body) + the
+    //                          breaking pass (header + guard) = 21
     //   for_sum (5 iters):     fn header(1) + 1 let(1) + 5 iters ×
     //                          (header + 1 body) + 1 trailing header +
     //                          1 tail line (`s`) = 14
@@ -2419,9 +2419,9 @@ fn test_loop_while_for_test_via_ct_print_full() {
     //   main:                  2 lines (fn header + `compute()`)
     //   start():               implicit start step at line 1
     //
-    // Total: 14 + 11 + 19 + 14 + 7 + 2 + 1 = 68.
+    // Total: 14 + 11 + 21 + 14 + 7 + 2 + 1 = 70.
     let counts = &doc["counts"];
-    assert_eq!(counts["steps"].as_u64(), Some(68), "steps; counts={counts}");
+    assert_eq!(counts["steps"].as_u64(), Some(70), "steps; counts={counts}");
     // The `<toplevel>` frame counts as a call: `start` opens it at depth 0
     // as the call tree's root, before any call the recorder makes
     // (trace-events.md, "Recorder Integration — Starting a Recording").
@@ -2433,11 +2433,11 @@ fn test_loop_while_for_test_via_ct_print_full() {
     );
 
     let events = doc["events"].as_array().expect("events array");
-    // 68 steps + 7 call_entry + 7 call_exit = 82 events.
+    // 70 steps + 7 call_entry + 7 call_exit = 84 events.
     // One of the call frames is `<toplevel>`, the call tree's root that
     // `start` opens at depth 0 and the recorder closes on exit
     // (trace-events.md, "Recorder Integration — Starting a Recording").
-    assert_eq!(events.len(), 82, "events.len()");
+    assert_eq!(events.len(), 84, "events.len()");
     assert_step_indices_monotonic(&doc);
 
     // ----- Call sequence + entry-key flush exit ----------------------
@@ -7241,6 +7241,8 @@ fn test_loop_while_for_test_per_iteration_steps() {
         loop_break.push(step(26, vec![v("n", 5 * k)]));
         loop_break.push(step(27, vec![v("i", k)]));
     }
+    // The fifth pass checks the guard, which now holds, and breaks.
+    loop_break.extend([step(24, vec![]), step(25, vec![])]);
     assert_eq!(
         per_fn["loop_break"], loop_break,
         "loop with break value, 4 iterations"
@@ -7372,4 +7374,152 @@ fn test_storage_test_storage_syscalls_recorded() {
             ("Read", "StorageRead", "0xcafe:value=7"),
         ]
     );
+}
+
+/// `for` loops over ranges, at their edges.  `grow_bound` changes the
+/// range's end inside the body: Cairo fixes the range when the loop
+/// starts, so the loop still runs three passes.  `shadow_outer` binds a
+/// loop variable with the same name as an outer binding: after the loop
+/// the outer `i` (100) is the one the `while` counts up from.  `discard`
+/// binds `_`, which is no variable.  `top_of_range` iterates a range
+/// ending at i64::MAX, whose next value does not fit.  The loop variable
+/// carries the type its range's typed bound names (`u32`, `u64`).
+#[test]
+fn test_for_range_edge_test_range_fixed_at_entry() {
+    let (doc, _) = record_and_dump_full(
+        "test_for_range_edge_test_range_fixed_at_entry",
+        "for_range_edge_test.cairo",
+    )
+    .expect("record for_range_edge_test.cairo");
+
+    type Step = (u64, Vec<(String, i64)>);
+    let mut per_fn: std::collections::BTreeMap<String, Vec<Step>> = Default::default();
+    let mut loop_var_types: Vec<(String, String, String)> = Vec::new();
+    let mut returns: Vec<(String, i64)> = Vec::new();
+    let events = doc["events"].as_array().expect("events array");
+    for ev in events {
+        let function = ev["function"]
+            .as_str()
+            .unwrap_or_default()
+            .rsplit("::")
+            .next()
+            .expect("name")
+            .to_string();
+        match ev["kind"].as_str() {
+            Some("step") => {
+                let line = ev["line"].as_u64().expect("line");
+                let mut vars = Vec::new();
+                for v in ev["vars"].as_array().expect("vars") {
+                    assert_eq!(v["value"]["kind"].as_str(), Some("Int"), "{v}");
+                    let name = v["varname"].as_str().expect("varname").to_string();
+                    if matches!(
+                        (function.as_str(), line),
+                        ("shadow_outer", 14) | ("top_of_range", 33)
+                    ) {
+                        loop_var_types.push((
+                            function.clone(),
+                            name.clone(),
+                            v["type_name"].as_str().expect("type_name").to_string(),
+                        ));
+                    }
+                    vars.push((name, v["value"]["i"].as_i64().expect("i")));
+                }
+                per_fn.entry(function).or_default().push((line, vars));
+            }
+            Some("call_exit") if function != "<toplevel>" => {
+                assert_eq!(ev["return_value"]["kind"].as_str(), Some("Int"), "{ev}");
+                returns.push((function, ev["return_value"]["i"].as_i64().expect("i")));
+            }
+            _ => {}
+        }
+    }
+
+    let v = |name: &str, i: i64| (name.to_string(), i);
+    let step = |line: u64, vars: Vec<(String, i64)>| (line, vars);
+
+    let mut grow_bound = vec![
+        step(1, vec![]),
+        step(2, vec![v("n", 3)]),
+        step(3, vec![v("c", 0)]),
+    ];
+    let mut c = 0;
+    for i in 0..3 {
+        c += i;
+        grow_bound.push(step(4, vec![v("i", i)]));
+        grow_bound.push(step(5, vec![v("n", 4 + i)]));
+        grow_bound.push(step(6, vec![v("c", c)]));
+    }
+    grow_bound.extend([step(4, vec![]), step(8, vec![])]);
+    assert_eq!(per_fn["grow_bound"], grow_bound, "range end fixed at entry");
+
+    let mut shadow_outer = vec![
+        step(11, vec![]),
+        step(12, vec![v("i", 100)]),
+        step(13, vec![v("t", 0)]),
+    ];
+    for (i, t) in [(0, 0), (1, 1)] {
+        shadow_outer.push(step(14, vec![v("i", i)]));
+        shadow_outer.push(step(15, vec![v("t", t)]));
+    }
+    shadow_outer.push(step(14, vec![]));
+    for i in [101, 102] {
+        shadow_outer.push(step(17, vec![]));
+        shadow_outer.push(step(18, vec![v("i", i)]));
+    }
+    shadow_outer.extend([step(17, vec![]), step(20, vec![])]);
+    assert_eq!(per_fn["shadow_outer"], shadow_outer, "outer binding kept");
+
+    let mut discard = vec![step(23, vec![]), step(24, vec![v("k", 0)])];
+    for k in [2, 4, 6] {
+        discard.push(step(25, vec![]));
+        discard.push(step(26, vec![v("k", k)]));
+    }
+    discard.extend([step(25, vec![]), step(28, vec![])]);
+    assert_eq!(per_fn["discard"], discard, "`_` binds no variable");
+
+    let top_of_range = vec![
+        step(31, vec![]),
+        step(32, vec![v("k", 0)]),
+        step(33, vec![v("j", i64::MAX)]),
+        step(34, vec![v("k", i64::MAX)]),
+        step(33, vec![]),
+        step(36, vec![]),
+    ];
+    assert_eq!(
+        per_fn["top_of_range"], top_of_range,
+        "range ending at i64::MAX"
+    );
+
+    let s = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
+    assert_eq!(
+        loop_var_types,
+        vec![
+            s("shadow_outer", "i", "u32"),
+            s("shadow_outer", "i", "u32"),
+            s("top_of_range", "j", "u64"),
+        ]
+    );
+
+    assert_eq!(
+        returns,
+        vec![
+            v("grow_bound", 3),
+            v("shadow_outer", 103),
+            v("discard", 6),
+            v("top_of_range", i64::MAX),
+            v("compute", 119),
+            v("main", 119),
+        ]
+    );
+
+    // Steps: grow_bound 14, shadow_outer 14, discard 10, top_of_range 6,
+    // compute 7, main 2, and the start step: 54.  Seven frames
+    // (`<toplevel>`, main, compute and the four loop functions) give
+    // 7 call_entry + 7 call_exit events.
+    let counts = &doc["counts"];
+    assert_eq!(counts["steps"].as_u64(), Some(54), "steps; counts={counts}");
+    assert_eq!(counts["calls"].as_u64(), Some(7), "calls; counts={counts}");
+    assert_eq!(counts["io_events"].as_u64(), Some(0), "io; counts={counts}");
+    assert_eq!(events.len(), 68, "events.len()");
+    assert_step_indices_monotonic(&doc);
 }
