@@ -403,8 +403,8 @@ fn ct_print_path() -> std::path::PathBuf {
 /// frame, nested under its caller, with one step per invocation on a
 /// synthetic line counter that advances in visit order.  The caller,
 /// contract, selector and calldata are the frame's args, the result
-/// felts its return value; events surface inside the frame that emitted
-/// them and storage diffs after the walk.
+/// felts its return value; the trace's `io` events are the emitted event
+/// and then the storage diff, in that order.
 #[test]
 fn test_replay_trace_content_via_ct_print() {
     use codetracer_cairo_recorder::starknet::{write_replay_trace, TransactionTrace};
@@ -545,7 +545,7 @@ fn test_replay_trace_content_via_ct_print() {
         "returns: {returns:?}"
     );
 
-    // The event surfaces in its emitter's frame; the storage diff last.
+    // The `io` events: the emitted event, then the storage diff, in that order.
     let io: Vec<(String, String)> = of_kind("io")
         .iter()
         .map(|e| {

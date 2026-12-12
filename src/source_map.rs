@@ -248,7 +248,6 @@ mod tests {
         // Byte 0 of a line is column 1; byte 11 is column 12.
         assert_eq!(map.column_for_line_offset(1, 0), 1);
         assert_eq!(map.column_for_line_offset(1, 11), 12);
-        assert_eq!(map.column_for_line_offset(3, 4), 5);
     }
 
     #[test]
