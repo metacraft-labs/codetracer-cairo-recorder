@@ -431,6 +431,11 @@ fn test_reexecute_entry_point_unknown_selector() {
 
 /// Compile `test-programs/starknet/simple_contract.cairo` into a Sierra
 /// contract class, the shape `starknet_getClassAt` returns.
+///
+/// `compile_path` finds the Cairo corelib by itself, in `./corelib` under
+/// the crate root (the test's working directory); it does not read
+/// `CAIRO_CORELIB_DIR`. CI's `just prepare-ci` fetches the pinned corelib
+/// there (`scripts/fetch-cairo-corelib.sh`), so local runs need the same.
 fn compile_simple_contract() -> SierraContractClass {
     let path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("test-programs/starknet/simple_contract.cairo");
