@@ -387,8 +387,16 @@ package codetracer_cairo_recorder:
     # also why the edge is not ordered after the cargo test build.
     const nimDependencyRoots = ["../nim-stew", "../nim-results"]
     var nimDependencyDirs: seq[string] = @[]
-    for dependencyRoot in nimDependencyRoots:
-      nimDependencyDirs.add(normalizedPath(activeProviderProjectRoot() / dependencyRoot))
+    # Reprobuild also runs this `build:` body while the provider starts, with
+    # no request and so no project root (`activeProviderProjectRoot()` is
+    # empty). The directories would then be relative, and `buildCtPrint`
+    # refuses anything but an existing absolute directory, so the provider
+    # would abort before it registered a single action. That pass's
+    # registrations are reset before a real invocation, so it gets no
+    # directories; codetracer-evm-recorder guards the same edge the same way.
+    if not providerStartupBodyActive():
+      for dependencyRoot in nimDependencyRoots:
+        nimDependencyDirs.add(normalizedPath(activeProviderProjectRoot() / dependencyRoot))
     let ctPrintBuild = buildCtPrint(traceFormatNimRoot,
                                     nimDependencyDirs = nimDependencyDirs)
 
