@@ -55,7 +55,7 @@ jobs:
         # codetracer + the extension (empty => lock). nix-blockchain-development
         # is cloned bare (no override) for the recorder_exec mcl-blockchain
         # flake override patched in below.
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # given no token; accepted from 7fb3fc8a on
         with:
           env-flavor: nix
           # No GitHub token: every repository this action reads here (the
