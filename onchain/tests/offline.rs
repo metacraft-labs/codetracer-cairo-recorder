@@ -597,6 +597,75 @@ fn steps_in_a_class_with_embedded_sources_are_on_cairo_lines() {
         .any(|v| v.as_str().unwrap().ends_with("erc20_mintable.cairo")));
 }
 
+fn step_pcs(out: &Path) -> Value {
+    let r = container_report(out);
+    let name = r["container"]["stepPcs"]
+        .as_str()
+        .expect("the report names its step pcs");
+    serde_json::from_str(&std::fs::read_to_string(out.join(TX).join(name)).unwrap()).unwrap()
+}
+
+/// Data-Contract §5.4, amended 2026-11-25: the instruction stream states the pc on EVERY
+/// step, and a step the container shows on a Cairo line keeps only that line. The
+/// recorder's `step-pcs.json` is where the producer gets that pc. One entry per container
+/// step, a pc on every step but the writer's `start`, each naming its class.
+#[test]
+fn every_step_keeps_its_pc_beside_the_container_cairo_lines_included() {
+    let out = scratch("step-pcs");
+    run_with_sources(&sources(), &out);
+    assert_eq!(container_report(&out)["container"]["cairoSteps"], 13195);
+    let p = step_pcs(&out);
+    assert_eq!(p["format"], "codetracer-cairo-onchain/step-pcs@1");
+    assert_eq!(p["steps"], 18903);
+    let pc = p["pc"].as_array().unwrap();
+    let class = p["class"].as_array().unwrap();
+    assert_eq!((pc.len(), class.len()), (18903, 18903));
+    assert!(
+        pc[0].is_null() && class[0] == -1,
+        "the writer's start step ran nothing"
+    );
+    assert!(
+        pc[1..].iter().all(|v| v.is_u64()),
+        "every executed step states its pc"
+    );
+    let classes: Vec<&str> = p["classes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(classes.contains(&EKUBO_CORE) && classes.contains(&STRK));
+    assert!(class[1..]
+        .iter()
+        .all(|k| (k.as_i64().unwrap() as usize) < classes.len()));
+}
+
+/// CONTROL: where a step is SHOWN does not change which instruction it RAN. The same
+/// bindings without their texts put every step on CASM, so the container itself states
+/// every pc; the step pcs are byte-identical to the run that put 13,195 steps on Cairo lines.
+#[test]
+fn control_step_pcs_do_not_depend_on_where_a_step_is_shown() {
+    let with = scratch("step-pcs-with");
+    run_with_sources(&sources(), &with);
+    let dir = scratch("step-pcs-no-text");
+    std::fs::create_dir_all(&dir).unwrap();
+    for e in std::fs::read_dir(sources()).unwrap() {
+        let p = e.unwrap().path();
+        let mut doc = gz_json(&p);
+        if let Some(files) = doc["files"].as_array_mut() {
+            for f in files {
+                f.as_object_mut().unwrap().remove("text");
+            }
+        }
+        let name = p.file_name().unwrap().to_string_lossy().replace(".gz", "");
+        std::fs::write(dir.join(name), doc.to_string()).unwrap();
+    }
+    let without = scratch("step-pcs-no-text-out");
+    run_with_sources(&dir, &without);
+    assert_eq!(container_report(&without)["container"]["cairoSteps"], 0);
+    assert_eq!(step_pcs(&with), step_pcs(&without));
+}
+
 #[test]
 fn control_the_same_bindings_without_their_texts_position_nothing_on_source() {
     let dir = scratch("cairo-no-text");
@@ -902,6 +971,32 @@ fn a_block_inside_the_documented_hole_reproduces() {
     for k in ["storageEntries", "nonces", "classHashes"] {
         assert_eq!(b["blockStateDiff"][k]["matches"], true, "{k}");
     }
+}
+
+/// A step at a program's END (one past its last word, where cairo-vm stops once an
+/// entry point returns) executes nothing, and the listing ends with a label line for it.
+/// It used to have no line and was shown at line 1, the top of the listing. Block
+/// 1,948,151's transaction 0x215e… has 5 such steps.
+#[test]
+fn a_step_at_a_programs_end_is_shown_on_its_own_line_not_line_one() {
+    let b = trace_fixture("mainnet-1948151", "1948151");
+    let txs = b["perTransaction"].as_array().unwrap();
+    let recorded: Vec<&Value> = txs.iter().filter(|t| t["recorded"] == true).collect();
+    assert!(!recorded.is_empty());
+    for t in &recorded {
+        assert_eq!(
+            t["container"]["stepsOnUnlistedPc"], 0,
+            "{}: a step whose pc has no listing line is shown at line 1",
+            t["txHash"]
+        );
+    }
+    let hole = recorded
+        .iter()
+        .find(|t| t["txHash"].as_str().unwrap().starts_with("0x215e5604a76b"))
+        .unwrap();
+    // CONTROL: the program-end steps exist, so the zero above is a placement, not an
+    // absence.
+    assert_eq!(hole["container"]["stepsAtProgramEnd"], 5);
 }
 
 // ── The divergence corpus: one case per applicable cell of the recorder coverage taxonomy

@@ -1,0 +1,57 @@
+[package]
+name = "codetracer-cairo-native"
+version = "0.1.0"
+edition = "2021"
+authors = ["Metacraft Labs Ltd"]
+description = "Records Cairo programs run by Cairo Native (with-trace-dump) or sierra-emu, mapped to Cairo source, for CodeTracer"
+license = "Apache-2.0"
+
+# A SEPARATE PACKAGE WITH ITS OWN LOCK, NOT A MODULE OF THE RECORDER, for the
+# same reason as ../onchain: Cargo unifies semver-compatible versions within
+# one lock, and cairo-native pins its own cairo-lang range and needs an
+# LLVM/MLIR 19 toolchain to build. Keeping it out of the recorder's lock means
+# the recorder's `cargo test --locked` neither changes nor needs LLVM. See
+# README.md in this directory.
+[workspace]
+
+[[bin]]
+name = "codetracer-cairo-native"
+path = "src/main.rs"
+
+[dependencies]
+# CodeTracer trace format (siblings, as for the recorder itself).
+codetracer_trace_types = { path = "../../codetracer-trace-format/codetracer_trace_types" }
+codetracer_trace_writer_nim = { path = "../../codetracer-trace-format/codetracer_trace_writer_nim" }
+
+# cairo-native 0.9.0-rc.6 is the newest release whose cairo-lang range
+# (~2.17.0-rc.4) covers the recorder's compiler. `with-trace-dump` records the
+# pre-statement state of every executed Sierra statement and pulls in sierra-emu,
+# whose `ProgramTrace` is the format both backends produce.
+cairo-native = { version = "=0.9.0-rc.6", features = ["with-trace-dump"] }
+sierra-emu = "=0.9.0-rc.6"
+# cairo-native's MLIR bindings, used to print the compiled module's debug
+# locations (the feasibility check reads them).
+melior = "=0.21.0"
+
+# Pinned exactly to the recorder's compiler release so this package and the
+# recorder compile against the same corelib (../corelib).
+cairo-lang-compiler = "=2.17.0-rc.4"
+cairo-lang-filesystem = "=2.17.0-rc.4"
+cairo-lang-lowering = "=2.17.0-rc.4"
+cairo-lang-sierra = "=2.17.0-rc.4"
+cairo-lang-sierra-generator = "=2.17.0-rc.4"
+cairo-lang-runner = "=2.17.0-rc.4"
+cairo-lang-utils = "=2.17.0-rc.4"
+cairo-lang-starknet-classes = "=2.17.0-rc.4"
+
+starknet-types-core = "0.2"
+num-bigint = "0.4"
+serde = { version = "1", features = ["derive"] }
+# cairo-vm 3.2 (via cairo-lang-runner) calls `Number::from_string_unchecked`,
+# which exists only with this feature; ../onchain enables it for the same reason.
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+eyre = "0.6"
+clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3"

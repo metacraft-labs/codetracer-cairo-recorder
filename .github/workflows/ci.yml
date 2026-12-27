@@ -24,7 +24,50 @@ concurrency:
 
 jobs:
   ci:
-    uses: metacraft-labs/devops-modules/.github/workflows/reusable-recorder-ci.yml@dev
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-recorder-ci.yml@651ef50cd7c9b806c1356a6b7a1a70e18e3427d0 # agents
     with:
       prepare-recipe: prepare-ci
-    secrets: inherit
+    # Only the secrets the shared recorder CI reads. `inherit` would also
+    # hand it the Attic push token, which recorder CI never uses.
+    secrets:
+      CI_TOKEN_PROVIDER_APP_ID: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+      CI_TOKEN_PROVIDER_PRIVATE_KEY: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+      ATTIC_PULL_TOKEN: ${{ secrets.ATTIC_PULL_TOKEN }}
+      MCL_S3_ARTIFACTS_ACCESS_KEY_ID: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
+      MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
+
+  # The source-only packaging channels (homebrew, nix, aur, scoop,
+  # chocolatey) verify without a build, so they run on every push and pull
+  # request here; deb and rpm are verified in publish-deb.yml / publish-rpm.yml
+  # on the package just built. `verify-package` is strict: a missing tool
+  # fails the job instead of passing it vacuously.
+  packaging:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    name: Verify packaging sources
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Mint installation token for cross-repo sibling clones
+        id: ci_token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+
+      - name: Setup dev env
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        with:
+          env-flavor: nix
+          gh-token: ${{ steps.ci_token.outputs.token }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          # Read the private cache only: without `attic-cache` nothing is
+          # uploaded from this job.
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
+          attic-endpoint: ${{ vars.ATTIC_ENDPOINT }}
+
+      - name: Verify packaging sources
+        run: dev-exec just verify-packaging-sources

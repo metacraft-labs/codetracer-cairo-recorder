@@ -2515,6 +2515,7 @@ fn test_loop_while_for_test_via_ct_print_full() {
             ("acc".to_string(), 20),
             ("i".to_string(), 2),
             ("total".to_string(), 23),
+            ("return_value".to_string(), 23),
         ]
     );
 }
@@ -3728,11 +3729,8 @@ fn test_generic_function_test_via_ct_print_full() {
     );
 
     // ----- Per-binding kind sequence — every `let` site for the
-    //       generic locals surfaces as a typed Int.  The recorder does
-    //       not emit a `return_value` step variable for `main` because
-    //       its tail `total` resolves to a felt252 expression rather
-    //       than an int-literal binding the recorder's
-    //       `var_values` map can seed.
+    //       generic locals and `main`'s observed `return_value` surface
+    //       as typed Ints.
     assert_eq!(
         observed_var_kinds(&doc),
         vec![
@@ -3745,6 +3743,7 @@ fn test_generic_function_test_via_ct_print_full() {
             ("hi".to_string(), "Int".to_string()),
             ("r".to_string(), "Int".to_string()),
             ("total".to_string(), "Int".to_string()),
+            ("return_value".to_string(), "Int".to_string()),
         ]
     );
     // `r = min(lo, hi)` per instantiation; `total = f + g`.
@@ -3760,6 +3759,7 @@ fn test_generic_function_test_via_ct_print_full() {
             ("hi".to_string(), 13),
             ("r".to_string(), 11),
             ("total".to_string(), 16),
+            ("return_value".to_string(), 16),
         ]
     );
 
@@ -4013,7 +4013,7 @@ fn test_trait_impl_test_via_ct_print_full() {
         vec![
             ("HelloImpl::greet".to_string(), "Void".to_string()),
             ("HiImpl::greet".to_string(), "Void".to_string()),
-            ("drive".to_string(), "Void".to_string()),
+            ("drive".to_string(), "Int".to_string()),
             ("main".to_string(), "Void".to_string()),
             ("<toplevel>".to_string(), "Void".to_string()),
         ]
@@ -4369,8 +4369,8 @@ fn test_match_pattern_test_via_ct_print_full() {
     assert_eq!(
         exit_kinds,
         vec![
-            ("classify".to_string(), "Void".to_string()),
-            ("run_all".to_string(), "Void".to_string()),
+            ("classify".to_string(), "Int".to_string()),
+            ("run_all".to_string(), "Int".to_string()),
             ("main".to_string(), "Void".to_string()),
             ("<toplevel>".to_string(), "Void".to_string()),
         ]
@@ -5645,9 +5645,9 @@ fn test_closure_test_via_ct_print_full() {
         .collect();
     assert_eq!(exit_returns.len(), 4);
     assert_eq!(exit_returns[0].0, "no_capture");
-    assert_eq!(exit_returns[0].1["kind"].as_str(), Some("Void"));
+    assert_eq!(exit_returns[0].1["kind"].as_str(), Some("Int"));
     assert_eq!(exit_returns[1].0, "with_capture");
-    assert_eq!(exit_returns[1].1["kind"].as_str(), Some("Void"));
+    assert_eq!(exit_returns[1].1["kind"].as_str(), Some("Int"));
     assert_eq!(exit_returns[2].0, "main");
     assert_eq!(exit_returns[2].1["kind"].as_str(), Some("Void"));
     // The call tree's root exits last and returns nothing: `start` opens
@@ -6331,11 +6331,11 @@ fn test_cairo_test_attribute_test_via_ct_print_full() {
         .collect();
     assert_eq!(exit_returns.len(), 5);
     assert_eq!(exit_returns[0].0, "add_test");
-    assert_eq!(exit_returns[0].1["kind"].as_str(), Some("Void"));
+    assert_eq!(exit_returns[0].1["kind"].as_str(), Some("Int"));
     assert_eq!(exit_returns[1].0, "sub_test");
-    assert_eq!(exit_returns[1].1["kind"].as_str(), Some("Void"));
+    assert_eq!(exit_returns[1].1["kind"].as_str(), Some("Int"));
     assert_eq!(exit_returns[2].0, "mul_test");
-    assert_eq!(exit_returns[2].1["kind"].as_str(), Some("Void"));
+    assert_eq!(exit_returns[2].1["kind"].as_str(), Some("Int"));
     assert_eq!(exit_returns[3].0, "main");
     assert_eq!(exit_returns[3].1["kind"].as_str(), Some("Void"));
     // The call tree's root exits last and returns nothing: `start` opens

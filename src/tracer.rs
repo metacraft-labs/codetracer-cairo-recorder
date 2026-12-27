@@ -478,8 +478,13 @@ impl CairoTracer {
             .collect();
 
         let fn_table = build_function_table(source_code, &user_functions);
-        let fn_returns =
-            compute_function_return_values(source_code, &fn_table, &var_values, panicked);
+        let fn_returns = compute_function_return_values(
+            source_code,
+            &fn_table,
+            &var_values,
+            &self.observed_locals,
+            panicked,
+        );
 
         // Walking entry: `main` is the canonical Cairo program entry
         // point.  If the source doesn't declare a `main` (atypical) we
@@ -1031,6 +1036,9 @@ impl CairoTracer {
         }
         let mut iters = 0u32;
         while let Some(cond) = eval_expr(&wl.condition, env) {
+            if cond == 0 && wl.skip_trailing_header {
+                break;
+            }
             // Header step (re-emitted each iteration so consumers can
             // count loop iterations from the trace alone).  Column is
             // `None` here: the simulator doesn't carry the original
@@ -1418,6 +1426,7 @@ struct WhileLoop {
     body_start_line: u32,
     closing_line: u32,
     condition: Expr,
+    skip_trailing_header: bool,
     /// Per-body-line parse: `Some(stmt)` if we recognised the
     /// assignment shape (`<name> = <expr>;`), `None` otherwise.  An
     /// unrecognised body line still emits a step but contributes no
@@ -2781,6 +2790,7 @@ fn parse_while_loops(lines: &[&str], start: usize, end: usize) -> Vec<WhileLoop>
                 body_start_line: (body_start + 1) as u32,
                 closing_line: (closing + 1) as u32,
                 condition,
+                skip_trailing_header: false,
                 body_statements,
             });
             // Advance past the loop's closing brace.  The header's
@@ -2789,6 +2799,89 @@ fn parse_while_loops(lines: &[&str], start: usize, end: usize) -> Vec<WhileLoop>
             // brace depth is unchanged across the consumed range.
             k = closing + 1;
             continue;
+        }
+
+        // Also support idiomatic Cairo 1 `loop { if <stop_cond> { break; }; ... };`
+        // so tree-sitter-cairo (`loop_expression`) and CodeTracer's Flow loop
+        // iteration slider both recognize the loop cleanly.
+        if depth == 1 && trimmed == "loop {" {
+            let header_line = (k + 1) as u32;
+            let body_start = k + 1;
+            let mut local_depth: i32 = 1;
+            let mut body_end_idx: Option<usize> = None;
+            let mut closing_idx: Option<usize> = None;
+            for (j, raw_line) in lines.iter().enumerate().take(end + 1).skip(k + 1) {
+                let lt = raw_line.trim();
+                let o = lt.matches('{').count() as i32;
+                let c = lt.matches('}').count() as i32;
+                local_depth += o - c;
+                if local_depth == 0 {
+                    closing_idx = Some(j);
+                    body_end_idx = Some(if j == 0 { 0 } else { j - 1 });
+                    break;
+                }
+            }
+            let (body_end, closing) = match (body_end_idx, closing_idx) {
+                (Some(b), Some(c)) => (b, c),
+                _ => {
+                    depth += opens - closes;
+                    k += 1;
+                    continue;
+                }
+            };
+            // Parse leading `if <stop_cond> { break; };` guard into continuation condition.
+            let mut loop_cond: Option<Expr> = None;
+            for raw_line in lines.iter().take(body_end + 1).skip(body_start) {
+                let lt = raw_line.trim();
+                if lt.is_empty() || lt.starts_with("//") {
+                    continue;
+                }
+                if let Some(after_if) = lt.strip_prefix("if ") {
+                    if let Some(brace_pos) = after_if.find('{') {
+                        let stop_text = after_if[..brace_pos].trim();
+                        let guard_body = after_if[brace_pos + 1..].trim();
+                        if guard_body.contains("break") {
+                            if let Some(Expr::Bin(op, lhs, rhs)) = parse_expr(stop_text) {
+                                let negated = match op {
+                                    BinOp::Eq => Some(BinOp::Ne),
+                                    BinOp::Ne => Some(BinOp::Eq),
+                                    BinOp::Ge => Some(BinOp::Lt),
+                                    BinOp::Gt => Some(BinOp::Le),
+                                    BinOp::Lt => Some(BinOp::Ge),
+                                    BinOp::Le => Some(BinOp::Gt),
+                                    _ => None,
+                                };
+                                if let Some(neg_op) = negated {
+                                    loop_cond = Some(Expr::Bin(neg_op, lhs, rhs));
+                                }
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            if let Some(condition) = loop_cond {
+                let mut body_statements =
+                    Vec::with_capacity(body_end.saturating_add(1).saturating_sub(body_start));
+                for raw_line in lines.iter().take(body_end + 1).skip(body_start) {
+                    let lt = raw_line.trim();
+                    if lt.is_empty() || lt.starts_with("if ") {
+                        body_statements.push(None);
+                        continue;
+                    }
+                    body_statements.push(parse_assignment_statement(lt));
+                }
+                out.push(WhileLoop {
+                    header_line,
+                    body_start_line: (body_start + 1) as u32,
+                    closing_line: (closing + 1) as u32,
+                    condition,
+                    skip_trailing_header: true,
+                    body_statements,
+                });
+                k = closing + 1;
+                continue;
+            }
         }
 
         depth += opens - closes;
@@ -3165,9 +3258,16 @@ fn compute_function_return_values(
     source: &str,
     fn_table: &[FunctionEntry],
     var_values: &std::collections::HashMap<String, i64>,
+    observed_locals: &ObservedLocals,
     panicked: bool,
 ) -> std::collections::HashMap<String, Option<i64>> {
     let mut out: std::collections::HashMap<String, Option<i64>> = std::collections::HashMap::new();
+    // On a panicked run no function returns a normal value: leave the map
+    // empty so every `call_exit` emits `NONE_VALUE` (`Void`), even when
+    // `observed_locals` recorded bindings executed before the panic.
+    if panicked {
+        return out;
+    }
 
     // Per-binding → callee map for every function body.  Cleaner than
     // re-parsing inside the propagation loop, and the syntactic shape
@@ -3175,15 +3275,18 @@ fn compute_function_return_values(
     let lines: Vec<&str> = source.lines().collect();
 
     // First pass: derive each non-main function's return value from the
-    // let-binding it's assigned to in some other function's body.  This
-    // catches the common pattern `let b: felt252 = inner(a, 2);` —
-    // where the VM-known value of `b` IS `inner`'s return value.
+    // let-binding it's assigned to in some other function's body.  Prefer
+    // the actual VM-observed local at that declaration line over the
+    // fallback `var_values` map so helpers never inherit `main`'s return.
     for entry in fn_table {
         for k in 0..entry.line_count {
             let abs = entry.start_line as usize + k;
             let line = lines.get(abs - 1).copied().unwrap_or("").trim();
             if let Some((bind_name, callee)) = parse_let_callee(line) {
-                if let Some(&val) = var_values.get(&bind_name) {
+                if let Some(val) = observed_locals
+                    .get(&bind_name, abs as u32)
+                    .or_else(|| var_values.get(&bind_name).copied())
+                {
                     out.entry(callee).or_insert(Some(val));
                 }
             }
@@ -3249,7 +3352,15 @@ fn compute_function_return_values(
                 && tail.chars().all(|c| c.is_alphanumeric() || c == '_')
                 && !tail.chars().all(|c| c.is_ascii_digit())
             {
-                if let Some(&v) = var_values.get(tail) {
+                let mut obs_val: Option<i64> = None;
+                for k in (0..entry.line_count).rev() {
+                    let abs = (entry.start_line as usize + k) as u32;
+                    if let Some(v) = observed_locals.get(tail, abs) {
+                        obs_val = Some(v);
+                        break;
+                    }
+                }
+                if let Some(v) = obs_val.or_else(|| var_values.get(tail).copied()) {
                     out.insert(entry.bare_name.clone(), Some(v));
                     continue;
                 }
@@ -3269,12 +3380,6 @@ fn compute_function_return_values(
             out.entry(entry.bare_name.clone()).or_insert(None);
         }
     }
-
-    // On a panic run, `var_values` will be empty (success-only) and
-    // every entry above falls through to `None` — exactly the
-    // `register_return(NONE_VALUE)` behaviour the `assert_*_void`
-    // helper pins down for `error_paths_test.cairo`.
-    let _ = panicked;
 
     out
 }
@@ -3704,11 +3809,11 @@ fn statement_columns_on_line(line_text: &str) -> Vec<u32> {
             b'"' => in_str = true,
             b'\'' => in_char = true,
             b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => {
-                if depth > 0 {
-                    depth -= 1;
-                }
-            }
+            // A stray closer (e.g. the `})` that ends a block opened on an
+            // earlier line) is ignored rather than driving `depth` negative,
+            // which would hide every later top-level `;` on the line.  The
+            // `depth == 0` case falls through to the `_` arm.
+            b')' | b']' | b'}' if depth > 0 => depth -= 1,
             b';' if depth == 0 => {
                 at_statement_start = true;
             }
@@ -3766,6 +3871,20 @@ mod tests {
         let cols = statement_columns_on_line("    let x = foo(1, 2); let y = 3;");
         assert_eq!(cols.len(), 2);
         assert_eq!(cols[0], 5);
+    }
+
+    #[test]
+    fn test_statement_columns_stray_closer_does_not_hide_later_statements() {
+        // The line closes a block opened on an earlier line, so `}` and `)`
+        // arrive at depth 0.  They must be ignored rather than drive the
+        // depth negative: the `;` after them is still top-level, so the
+        // following statement gets its own column.
+        //
+        //   "    }); let y = 0;"
+        //        ^   ^
+        //        5   9
+        let cols = statement_columns_on_line("    }); let y = 0;");
+        assert_eq!(cols, vec![5, 9]);
     }
 
     #[test]
@@ -3837,5 +3956,312 @@ fn compute() -> (felt252, felt252, felt252, felt252, felt252) {
 "#;
         let vars = parse_return_expression(source);
         assert_eq!(vars, vec!["a", "b", "sum_val", "doubled", "final_result"]);
+    }
+
+    #[test]
+    fn test_parse_while_loops_cairo1_loop_with_break_guard() {
+        let source = "\
+fn main() -> felt252 {
+    let mut i: felt252 = 0;
+    let mut sum: felt252 = 0;
+    loop {
+        if i >= 4 { break; };
+        sum = sum + i;
+        i = i + 1;
+    };
+    sum
+}";
+        let lines: Vec<&str> = source.lines().collect();
+        let loops = parse_while_loops(&lines, 0, lines.len() - 1);
+        assert_eq!(loops.len(), 1, "expected one loop, got {}", loops.len());
+        let wl = &loops[0];
+        assert_eq!(wl.header_line, 4);
+        assert_eq!(wl.body_start_line, 5);
+        assert_eq!(wl.closing_line, 8);
+        assert!(wl.skip_trailing_header);
+
+        let mut env = std::collections::HashMap::new();
+        env.insert("i".to_string(), 0i64);
+        assert_eq!(eval_expr(&wl.condition, &env), Some(1));
+        env.insert("i".to_string(), 4i64);
+        assert_eq!(eval_expr(&wl.condition, &env), Some(0));
+
+        assert_eq!(wl.body_statements.len(), 3);
+        assert!(wl.body_statements[0].is_none(), "break guard line is None");
+        assert_eq!(
+            wl.body_statements[1].as_ref().map(|s| s.target.as_str()),
+            Some("sum")
+        );
+        assert_eq!(
+            wl.body_statements[2].as_ref().map(|s| s.target.as_str()),
+            Some("i")
+        );
+    }
+
+    #[test]
+    fn test_compute_function_return_values_prefers_observed_locals() {
+        let source = "\
+fn double(x: felt252) -> felt252 {
+    let res: felt252 = x * 2;
+    res
+}
+
+fn main() -> felt252 {
+    let a: felt252 = 5;
+    let doubled: felt252 = double(a);
+    let res: felt252 = doubled + 1;
+    res
+}";
+        let user_fns = ["double", "main"];
+        let fn_table = build_function_table(source, &user_fns);
+
+        // Simulate `var_values` carrying `main`'s final return value (11) for
+        // `res` and a stale fallback for `doubled`, while `observed_locals`
+        // records the real per-line VM values.
+        let mut var_values = std::collections::HashMap::new();
+        var_values.insert("doubled".to_string(), 999);
+        var_values.insert("res".to_string(), 11);
+
+        let mut observed = ObservedLocals::default();
+        observed.insert_for_test("res", 2, 10);
+        observed.insert_for_test("doubled", 8, 10);
+        observed.insert_for_test("res", 9, 11);
+
+        let returns =
+            compute_function_return_values(source, &fn_table, &var_values, &observed, false);
+        assert_eq!(returns.get("double").copied().flatten(), Some(10));
+        assert_eq!(returns.get("main").copied().flatten(), Some(11));
+
+        let panicked_returns =
+            compute_function_return_values(source, &fn_table, &var_values, &observed, true);
+        assert!(
+            panicked_returns.is_empty(),
+            "panicked runs must not claim return values from observed_locals"
+        );
+    }
+
+    #[test]
+    fn test_statement_columns_escaped_quote_inside_string() {
+        // `\"` does not close the string, so the `;` after it is still
+        // inside the literal and does not start a statement.
+        let cols = statement_columns_on_line(r#"    let s = "a\";b"; let t = 1;"#);
+        assert_eq!(cols, vec![5, 22]);
+    }
+
+    #[test]
+    fn test_statement_columns_escaped_quote_after_literal_text() {
+        // The escape can follow other characters of the literal, both in
+        // a string and in a single-quoted short string.
+        let cols = statement_columns_on_line(r#"    let s = "ab\";c"; let t = 1;"#);
+        assert_eq!(cols, vec![5, 23]);
+        let cols = statement_columns_on_line(r"    let m = 'it\'s;'; let t = 1;");
+        assert_eq!(cols, vec![5, 23]);
+    }
+
+    #[test]
+    fn test_statement_columns_char_literals() {
+        // `'\''` is one char literal and `';'` holds a semicolon: neither
+        // splits the statement it sits in.
+        let cols = statement_columns_on_line(r"    let c = '\''; let d = ';'; let e = 2;");
+        assert_eq!(cols, vec![5, 19, 32]);
+    }
+
+    #[test]
+    fn test_statement_columns_blank_line_falls_back_to_column_one() {
+        assert_eq!(statement_columns_on_line(""), vec![1]);
+        assert_eq!(statement_columns_on_line("    "), vec![1]);
+    }
+
+    /// Parse `input` with the simulator's expression grammar and evaluate
+    /// it against `vars`.
+    fn eval_str(input: &str, vars: &[(&str, i64)]) -> Option<i64> {
+        let env: std::collections::HashMap<String, i64> =
+            vars.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        eval_expr(&parse_expr(input)?, &env)
+    }
+
+    #[test]
+    fn test_parse_expr_arithmetic() {
+        assert_eq!(eval_str("1 + 2", &[]), Some(3));
+        assert_eq!(eval_str("5 - 3", &[]), Some(2));
+        assert_eq!(eval_str("10 - 4 - 3", &[]), Some(3));
+        assert_eq!(eval_str("2 * 3", &[]), Some(6));
+        assert_eq!(eval_str("2*3*4", &[]), Some(24));
+        assert_eq!(eval_str("1 + 2 * 3", &[]), Some(7));
+        assert_eq!(eval_str("(1 + 2) * 3", &[]), Some(9));
+        assert_eq!(eval_str("((4))", &[]), Some(4));
+        assert_eq!(eval_str("  7  ", &[]), Some(7));
+    }
+
+    #[test]
+    fn test_parse_expr_variables() {
+        assert_eq!(eval_str("acc + i", &[("acc", 10), ("i", 3)]), Some(13));
+        assert_eq!(eval_str("_x * 2", &[("_x", 4)]), Some(8));
+        assert_eq!(eval_str("n_2 - 1", &[("n_2", 4)]), Some(3));
+        // An unbound variable has no value.
+        assert_eq!(eval_str("missing + 1", &[]), None);
+    }
+
+    #[test]
+    fn test_parse_expr_comparisons() {
+        for (expr, want) in [
+            ("1 < 2", 1),
+            ("2 < 2", 0),
+            ("3 < 2", 0),
+            ("1 <= 2", 1),
+            ("2 <= 2", 1),
+            ("3 <= 2", 0),
+            ("1 > 2", 0),
+            ("2 > 2", 0),
+            ("3 > 2", 1),
+            ("1 >= 2", 0),
+            ("2 >= 2", 1),
+            ("3 >= 2", 1),
+            ("2 == 2", 1),
+            ("2 == 3", 0),
+            ("2 != 2", 0),
+            ("2 != 3", 1),
+            ("i < n", 1),
+        ] {
+            assert_eq!(eval_str(expr, &[("i", 1), ("n", 5)]), Some(want), "{expr}");
+        }
+    }
+
+    #[test]
+    fn test_parse_expr_logic() {
+        for (expr, want) in [
+            ("1 && 1", 1),
+            ("1 && 0", 0),
+            ("0 && 1", 0),
+            ("0 && 0", 0),
+            ("1 || 1", 1),
+            ("1 || 0", 1),
+            ("0 || 1", 1),
+            ("0 || 0", 0),
+            ("1 < 2 && 3 >= 3", 1),
+            ("1 > 2 || 3 == 3", 1),
+            ("1 > 2 || 3 != 3", 0),
+            ("i < 10 && i != 5", 1),
+        ] {
+            assert_eq!(eval_str(expr, &[("i", 4)]), Some(want), "{expr}");
+        }
+    }
+
+    #[test]
+    fn test_parse_expr_rejects_input_outside_the_grammar() {
+        for expr in ["", "1 2", "1 +", "(1 + 2", "a.b", "f(x)", "x / 2", "-1"] {
+            assert!(parse_expr(expr).is_none(), "{expr:?} should not parse");
+        }
+    }
+
+    #[test]
+    fn test_parse_assignment_statement() {
+        let st = parse_assignment_statement("        acc = acc + i;").expect("assignment");
+        assert_eq!(st.target, "acc");
+        let env = [("acc".to_string(), 5), ("i".to_string(), 2)]
+            .into_iter()
+            .collect();
+        assert_eq!(eval_expr(&st.rhs, &env), Some(7));
+
+        let st = parse_assignment_statement("my_count = 3;").expect("assignment");
+        assert_eq!(st.target, "my_count");
+    }
+
+    #[test]
+    fn test_parse_assignment_statement_rejects_non_assignments() {
+        for line in [
+            "x == 1;",
+            "x <= 1;",
+            "x >= 1;",
+            "x != 1;",
+            "= 1;",
+            "self.x = 1;",
+            "arr[0] = 1;",
+            "let y = 1;",
+            "x = foo(1);",
+            "return x;",
+        ] {
+            assert!(parse_assignment_statement(line).is_none(), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn test_parse_let_int_init() {
+        assert_eq!(parse_let_int_init("let x = 5;"), Some(("x".to_string(), 5)));
+        assert_eq!(
+            parse_let_int_init("    let mut acc = 0;"),
+            Some(("acc".to_string(), 0))
+        );
+        assert_eq!(
+            parse_let_int_init("let mut i: u32 = 10;"),
+            Some(("i".to_string(), 10))
+        );
+        assert_eq!(
+            parse_let_int_init("let n: felt252 = 42"),
+            Some(("n".to_string(), 42))
+        );
+        assert_eq!(parse_let_int_init("let y = foo();"), None);
+        assert_eq!(parse_let_int_init("let (a, b) = (1, 2);"), None);
+        assert_eq!(parse_let_int_init("let = 3;"), None);
+        assert_eq!(parse_let_int_init("x = 3;"), None);
+    }
+
+    #[test]
+    fn test_felt_decimal_to_bytes() {
+        assert_eq!(felt_decimal_to_bytes("0", 31), vec![0]);
+        assert_eq!(felt_decimal_to_bytes("65", 31), vec![65]);
+        assert_eq!(felt_decimal_to_bytes("255", 31), vec![255]);
+        assert_eq!(felt_decimal_to_bytes("256", 31), vec![1, 0]);
+        assert_eq!(felt_decimal_to_bytes("258", 31), vec![1, 2]);
+        // 'abcd' packed big-endian.
+        assert_eq!(felt_decimal_to_bytes("1633837924", 31), b"abcd".to_vec());
+        // `max_len` keeps the low-order bytes: 0x010203 capped to 2 bytes.
+        assert_eq!(felt_decimal_to_bytes("66051", 2), vec![2, 3]);
+        assert_eq!(felt_decimal_to_bytes("66051", 3), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn test_bytes_to_printable_run() {
+        assert_eq!(bytes_to_printable_run(b"\x00\x01hello\x00ab"), "hello");
+        // The longest run wins wherever it sits.
+        assert_eq!(bytes_to_printable_run(b"abcde\x00fg"), "abcde");
+        assert_eq!(bytes_to_printable_run(b"ab\x00cdefg"), "cdefg");
+        // Of two equally long runs the first is kept.
+        assert_eq!(bytes_to_printable_run(b"abc\x00def"), "abc");
+        assert_eq!(bytes_to_printable_run(b"abc\x00def\x00"), "abc");
+        // Surrounding spaces are trimmed; `~` is printable, DEL is not.
+        assert_eq!(bytes_to_printable_run(b"  hi ~  \x7f"), "hi ~");
+        assert_eq!(bytes_to_printable_run(b"\x00\x1f"), "");
+    }
+
+    #[test]
+    fn test_decode_cairo_panic_message() {
+        // 'assertion failed' as one short-string felt, framed by small
+        // integers (tags / lengths) that carry no text.
+        let values = ["0", "129534570244439203150460526232282621284", "16"];
+        assert_eq!(decode_cairo_panic_message(&values), "assertion failed");
+
+        // Several text felts join with a space.
+        let values = ["1354566911789255062900", "2054947582203734680691"];
+        assert_eq!(decode_cairo_panic_message(&values), "Index out of bounds");
+
+        // Runs shorter than four characters are dropped ('abc'); four
+        // characters ('abcd') are kept.
+        let values = ["6382179", "1633837924"];
+        assert_eq!(decode_cairo_panic_message(&values), "abcd");
+
+        // Numeric-only payloads decode to nothing.
+        let values = [7u64, 1, 0];
+        assert_eq!(decode_cairo_panic_message(&values), "");
+    }
+
+    #[test]
+    fn test_statement_columns_semicolons_inside_brackets_parens_and_braces() {
+        // Only top-level `;` split; nested ones in `[...]`, `(...)` and
+        // `{...}` stay inside their statement.
+        let cols = statement_columns_on_line(
+            "    let a = [1; 3]; let b = f(x; y); let c = { z; w }; d();",
+        );
+        assert_eq!(cols, vec![5, 21, 38, 56]);
     }
 }

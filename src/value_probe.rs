@@ -71,6 +71,11 @@ impl ObservedLocals {
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
     }
+
+    #[cfg(test)]
+    pub(crate) fn insert_for_test(&mut self, name: impl Into<String>, line: u32, value: i64) {
+        self.values.insert((name.into(), line), value);
+    }
 }
 
 /// Observe the runtime values of the named locals of `source_path`.

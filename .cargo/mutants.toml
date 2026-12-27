@@ -1,0 +1,50 @@
+# cargo-mutants configuration for the mutation-guided tests of the recorder's
+# source map, snforge/replay conversion and tracer source-text helpers.
+#
+#   cargo mutants --in-place
+#
+# needs the same environment as `cargo test`: ct-print built in the sibling
+# codetracer-trace-format-nim checkout and the Cairo corelib in ./corelib
+# (see `just prepare-ci`).
+
+# Mutate all of src/source_map.rs and src/starknet.rs, and the source-text
+# helpers of src/tracer.rs (statement columns, the loop simulator's expression
+# grammar, assignment and `let` parsing, panic-message decoding).
+examine_re = [
+    '^src/(source_map|starknet)\.rs:',
+    '^src/tracer\.rs:.*\b(statement_columns_on_line|extract_fn_name|decode_cairo_panic_message|felt_decimal_to_bytes|bytes_to_printable_run|parse_expr|ExprParser|eval_expr|parse_assignment_statement|parse_let_int_init)\b',
+]
+
+# Note: cargo-mutants also lists the two `delete field replace_ids` mutants of
+# the CompilerConfig literals in tracer.rs (trace_program) and value_probe.rs
+# (observe_locals), ignoring `examine_re` and `exclude_re`. They belong to the
+# recording pipeline; the end-to-end tests outside the set below catch the
+# tracer.rs one.
+
+# Each mutant runs a targeted test set: all unit tests plus the fast StarkNet,
+# snforge, replay and RPC integration tests. The end-to-end Cairo recording
+# tests (about 11 minutes per run) are left out; run them once on the
+# survivors.
+additional_cargo_test_args = [
+    "--locked",
+    "--",
+    "tests::",
+    "synthetic_paths",
+    "starknet",
+    "snforge",
+    "replay",
+    "class_at",
+    "entry_point",
+    "trace_transaction",
+    "storage_test",
+    "event_test",
+    "syscalls_test",
+    "visibility_decorators",
+    "component_test",
+    "interface_dispatcher",
+    "ecdsa",
+]
+
+# Mutants that loop forever are cut off at 60 seconds.
+timeout_multiplier = 1.0
+minimum_test_timeout = 60
