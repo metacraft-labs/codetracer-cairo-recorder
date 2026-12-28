@@ -62,6 +62,7 @@ lint: onchain-lint
   cargo clippy --locked --all-targets -- -D warnings
   bash tests/verify-cli-convention-no-silent-skip.sh
   bash tests/verify-package-no-vacuous-pass.sh
+  bash tests/build-package-no-vacuous-pass.sh
 
 format:
   cargo fmt
