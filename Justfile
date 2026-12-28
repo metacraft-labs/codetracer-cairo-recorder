@@ -149,6 +149,15 @@ bump-version component:
 
 # Build a release artifact for the given channel.
 # Channels: homebrew nix aur deb rpm scoop chocolatey
+#
+# Strict by default when a channel is named: an unknown name exits 2, and a
+# missing tool or a failed build exits non-zero, because a build that did
+# not run must not report success. CT_BUILD_STRICT=0 turns a missing tool
+# into a warning (the channel is listed as left out). A build that ran and
+# failed is always an error. `packaging/build-all.sh` with no channel named
+# still builds homebrew,nix,aur,deb,rpm; a missing tool there is a warning
+# unless CT_BUILD_STRICT=1, and the last lines say which channels were built
+# and which were left out.
 build-package channel:
     CT_PACKAGING_CHANNELS={{channel}} bash packaging/build-all.sh
 
