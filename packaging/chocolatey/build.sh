@@ -76,8 +76,14 @@ if [[ "$ZIP_PATH" != "-" && "$ZIP_PATH" != "/dev/null" ]]; then
     exit 1
   fi
   SHA=$(sha256sum "$ZIP_PATH" | awk '{print $1}')
-  sed -i "s/REPLACE_AT_PUBLISH_TIME_windows_x86_64/$SHA/" \
+  # Portable in-place rewrite: BSD sed (macOS) requires a backup suffix
+  # after `-i`, GNU sed does not. Write through a temp file instead.
+  sed "s/REPLACE_AT_PUBLISH_TIME_windows_x86_64/$SHA/" \
+    "$STAGE/tools/chocolateyInstall.ps1" > "$STAGE/tools/chocolateyInstall.ps1.tmp"
+  mv "$STAGE/tools/chocolateyInstall.ps1.tmp" \
     "$STAGE/tools/chocolateyInstall.ps1"
+else
+  echo "::warning::chocolatey: no windows-x86_64 zip supplied; leaving placeholder checksum — this package cannot be installed" >&2
 fi
 
 # Prefer real `choco pack`; fall back to a hand-rolled .nupkg via
