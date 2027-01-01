@@ -22,21 +22,13 @@ jobs:
         runner: [[self-hosted, windows, x64], [self-hosted, windows, arm64]]
     runs-on: ${{ matrix.runner }}
     steps:
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - uses: actions/checkout@v5
         with:
           submodules: recursive
 
       - name: Setup dev env
         # setup-dev-env clones the listed siblings at the
-        # workspace-lock-pinned revisions and installs `dev-exec`, which
+        # revisions repro.lock pins and installs `dev-exec`, which
         # replays this repo's Windows DIY dev env (env.ps1 → Rust,
         # capnproto, Nim) for each wrapped command. This replaces the
         # open-coded manifest/resolve/clone steps plus the
@@ -44,7 +36,15 @@ jobs:
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: windows-diy
-          gh-token: ${{ steps.app-token.outputs.token }}
+          # A read-only token for the siblings listed here and nothing
+          # else: the action mints it, uses it in its own steps and revokes it.
+          # A sibling added to `siblings:` is added here.
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          repositories: |
+            codetracer
+            codetracer-trace-format
+            codetracer-trace-format-nim
           siblings: |
             codetracer
             codetracer-trace-format

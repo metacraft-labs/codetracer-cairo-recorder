@@ -51,19 +51,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Mint installation token for cross-repo sibling clones
-        id: ci_token
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Setup dev env
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: nix
-          gh-token: ${{ steps.ci_token.outputs.token }}
+          # A read-only token for the siblings in .github/sibling-repos and nothing
+          # else: the action mints it, uses it in its own steps and revokes it.
+          # A sibling added there is added here.
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          repositories: |
+            codetracer-trace-format
+            codetracer-trace-format-nim
+            nim-results
+            nim-stew
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           # Read the private cache only: without `attic-cache` nothing is

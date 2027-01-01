@@ -40,24 +40,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Setup dev env (windows-diy flavor)
         # setup-dev-env clones the siblings listed below at the
-        # workspace-lock-pinned revisions before materialising the env.
+        # revisions repro.lock pins before materialising the env.
         # Cairo's env.ps1 dot-sources `../codetracer/env.ps1` for the
         # shared CodeTracer toolchain, so `codetracer` is added to the
         # common trace-format build set via an explicit `siblings:` input.
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: windows-diy
-          gh-token: ${{ steps.app-token.outputs.token }}
+          # A read-only token for the siblings listed here and nothing
+          # else: the action mints it, uses it in its own steps and revokes it.
+          # A sibling added to `siblings:` is added here.
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          repositories: |
+            codetracer
+            codetracer-trace-format
+            codetracer-trace-format-nim
           siblings: |
             codetracer
             codetracer-trace-format
