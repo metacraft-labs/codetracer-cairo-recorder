@@ -19,7 +19,6 @@
 //! uses a binding, so a binding for a different class is never applied.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use cairo_lang_sierra::debug_info::DebugInfo;
@@ -31,6 +30,7 @@ use starknet_api::state::SierraContractClass;
 use starknet_types_core::felt::Felt;
 use starknet_types_core::hash::{Poseidon, StarkHash};
 
+use crate::files::{self, shown, Folder};
 use crate::state::ClassRecord;
 
 pub const FORMAT: &str = "codetracer-cairo-onchain/class-source@1";
@@ -65,15 +65,10 @@ pub struct Bound {
 }
 
 fn read_json(p: &Path) -> Result<Value> {
-    let bytes = std::fs::read(p).map_err(|e| eyre!("{}: {e}", p.display()))?;
-    let text = if p.extension().is_some_and(|x| x == "gz") {
-        let mut s = String::new();
-        flate2::read::GzDecoder::new(&bytes[..]).read_to_string(&mut s)?;
-        s
-    } else {
-        String::from_utf8(bytes)?
-    };
-    Ok(serde_json::from_str(&text)?)
+    Ok(serde_json::from_str(&files::read_text(
+        p,
+        files::MAX_DOCUMENT,
+    )?)?)
 }
 
 fn felts(v: &Value) -> Result<Vec<Felt>> {
@@ -116,7 +111,7 @@ pub fn bind(
     built: &Path,
     class_hash: Felt,
     build: Value,
-    roots: &[(String, PathBuf)],
+    folders: &SourceFolders,
     embed: bool,
 ) -> Result<Value> {
     let mut chain = read_json(chain_class)?;
@@ -205,7 +200,7 @@ pub fn bind(
         o.remove("annotations");
     }
     let (locations, files) = match parsed.annotations.get(CODE_LOCATIONS) {
-        Some(a) => code_locations(a, cs_statements(&cs)?, roots, embed)?,
+        Some(a) => code_locations(a, cs_statements(&cs)?, folders, embed)?,
         None => (Value::Null, Value::Null),
     };
     Ok(json!({
@@ -244,43 +239,130 @@ fn cs_statements(sierra: &[Felt]) -> Result<usize> {
         .len())
 }
 
-/// A build path, named so it means the same on every machine: under a `--root LABEL=DIR`
-/// it is `LABEL/<relative>`; in Scarb's cache it is the package and version it belongs to
-/// (`core@2.15.0/src/integer.cairo`, `openzeppelin_token@3.0.0/src/erc20/erc20.cairo`,
-/// `starkware-starknet-utils@8f41888/packages/…`). A path that is neither is refused:
-/// nothing machine-specific may reach a published binding.
-fn stable_path(p: &str, roots: &[(String, PathBuf)]) -> Result<String> {
-    for (label, dir) in roots {
-        if let Ok(rel) = Path::new(p).strip_prefix(dir) {
-            return Ok(format!("{label}/{}", rel.display()));
-        }
+/// The folders a build's source files are taken from: the ones the user named with a
+/// label each, and the package folders in Scarb's cache. All without links.
+pub struct SourceFolders {
+    roots: Vec<(String, PathBuf)>,
+    /// `<cache>/registry`, when there is one.
+    registry: Option<PathBuf>,
+}
+
+/// A source file in one of these folders.
+struct SourceFile {
+    /// What a binding calls it, the same on every machine.
+    name: String,
+    folder: PathBuf,
+    below: PathBuf,
+}
+
+impl SourceFolders {
+    /// `cache` is Scarb's cache when the user named it; otherwise it is looked for where
+    /// Scarb does.
+    pub fn new(roots: &[(String, PathBuf)], cache: Option<&Path>) -> Result<Self> {
+        let real = |dir: &Path| {
+            dir.canonicalize()
+                .map_err(|e| eyre!("{}: {e}", dir.display()))
+        };
+        let registry = match cache {
+            Some(cache) => Some(real(&cache.join("registry"))?),
+            None => scarb_cache().and_then(|c| c.join("registry").canonicalize().ok()),
+        };
+        let roots = roots
+            .iter()
+            .map(|(label, dir)| Ok((label.clone(), real(dir)?)))
+            .collect::<Result<_>>()?;
+        Ok(Self { roots, registry })
     }
-    let after = |m: &str| p.find(m).map(|i| &p[i + m.len()..]);
-    if let Some(rest) = after("/registry/std/") {
+
+    /// The source file at the build path `p`: an ordinary `.cairo` file that lies below one
+    /// of these folders once links are resolved, whatever its path says. Under a `--root
+    /// LABEL=DIR` it is called `LABEL/<relative>`; in Scarb's cache by the package and
+    /// version it belongs to (`core@2.15.0/src/integer.cairo`,
+    /// `openzeppelin_token@3.0.0/src/erc20/erc20.cairo`,
+    /// `starkware-starknet-utils@8f41888/packages/…`). Any other path is refused, so nothing
+    /// machine-specific reaches a published binding.
+    fn find(&self, p: &str) -> Result<SourceFile> {
+        let given = shown(Path::new(p));
+        let real = Path::new(p)
+            .canonicalize()
+            .map_err(|e| eyre!("source file {given}: {e} (the build tree must still exist)"))?;
+        if real.extension().is_none_or(|x| x != "cairo") || !real.is_file() {
+            bail!("source file {given} is no ordinary .cairo file");
+        }
+        let in_root = self.roots.iter().find_map(|(label, dir)| {
+            let below = real.strip_prefix(dir).ok()?;
+            Some((format!("{label}/{}", below.to_str()?), dir, below))
+        });
+        let in_cache = || {
+            let dir = self.registry.as_ref()?;
+            let below = real.strip_prefix(dir).ok()?;
+            Some((package_path(below.to_str()?)?, dir, below))
+        };
+        let Some((name, folder, below)) = in_root.or_else(in_cache) else {
+            bail!(
+                "source file {given} is below no --root and in no package of Scarb's cache ({}); \
+                 name its folder with --root LABEL=DIR, or the cache with --scarb-cache DIR",
+                match &self.registry {
+                    Some(dir) => format!("looked in {}", shown(dir)),
+                    None => "none was found".to_string(),
+                }
+            );
+        };
+        if !files::is_plain(&name) {
+            bail!("source file {given}: a binding can't name {name:?}");
+        }
+        Ok(SourceFile {
+            name,
+            folder: folder.clone(),
+            below: below.to_path_buf(),
+        })
+    }
+}
+
+impl SourceFile {
+    fn read(&self) -> Result<Vec<u8>> {
+        Folder::named(&self.folder)?.read(&self.below, files::MAX_SOURCE)
+    }
+}
+
+/// Where Scarb keeps the packages it fetched: `SCARB_CACHE`, or its folder in the user's
+/// cache folder.
+fn scarb_cache() -> Option<PathBuf> {
+    let folder = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    folder("SCARB_CACHE").or_else(|| {
+        if cfg!(target_os = "macos") {
+            return Some(folder("HOME")?.join("Library/Caches/com.swmansion.scarb"));
+        }
+        let cache = folder("XDG_CACHE_HOME").or_else(|| Some(folder("HOME")?.join(".cache")));
+        Some(cache?.join("scarb"))
+    })
+}
+
+/// A file below `registry/` in Scarb's cache, named by the package and version it belongs
+/// to. None when it is in no package.
+fn package_path(below: &str) -> Option<String> {
+    if let Some(rest) = below.strip_prefix("std/") {
         // v2.15.0/core/src/x.cairo
         let mut it = rest.splitn(3, '/');
-        if let (Some(v), Some(pkg), Some(tail)) = (it.next(), it.next(), it.next()) {
-            return Ok(format!("{pkg}@{}/{tail}", v.trim_start_matches('v')));
-        }
+        let (v, pkg, tail) = (it.next()?, it.next()?, it.next()?);
+        return Some(format!("{pkg}@{}/{tail}", v.trim_start_matches('v')));
     }
-    if let Some(rest) = after("/registry/src/") {
+    if let Some(rest) = below.strip_prefix("src/") {
         // <registry>/<pkg>-<ver>/x.cairo
         let mut it = rest.splitn(3, '/');
-        if let (Some(_), Some(pv), Some(tail)) = (it.next(), it.next(), it.next()) {
-            if let Some((pkg, ver)) = pv.rsplit_once('-') {
-                return Ok(format!("{pkg}@{ver}/{tail}"));
-            }
-        }
+        let (_, pv, tail) = (it.next()?, it.next()?, it.next()?);
+        let (pkg, ver) = pv.rsplit_once('-')?;
+        return Some(format!("{pkg}@{ver}/{tail}"));
     }
-    if let Some(rest) = after("/registry/git/checkouts/") {
-        // <name>-<hash>/<rev>/x.cairo
-        let mut it = rest.splitn(3, '/');
-        if let (Some(nh), Some(rev), Some(tail)) = (it.next(), it.next(), it.next()) {
-            let name = nh.rsplit_once('-').map_or(nh, |(n, _)| n);
-            return Ok(format!("{name}@{rev}/{tail}"));
-        }
-    }
-    bail!("source path {p} is under no --root and not in Scarb's cache; name its root")
+    // git/checkouts/<name>-<hash>/<rev>/x.cairo
+    let mut it = below.strip_prefix("git/checkouts/")?.splitn(3, '/');
+    let (nh, rev, tail) = (it.next()?, it.next()?, it.next()?);
+    let name = nh.rsplit_once('-').map_or(nh, |(n, _)| n);
+    Some(format!("{name}@{rev}/{tail}"))
 }
 
 /// Per Sierra statement, the ONE Cairo location a step there is shown at, and the files
@@ -296,14 +378,15 @@ fn stable_path(p: &str, roots: &[(String, PathBuf)]) -> Result<String> {
 fn code_locations(
     annotation: &Value,
     statements: usize,
-    roots: &[(String, PathBuf)],
+    folders: &SourceFolders,
     embed: bool,
 ) -> Result<(Value, Value)> {
     let map = annotation["statements_code_locations"]
         .as_object()
         .ok_or_else(|| eyre!("{CODE_LOCATIONS}: no statements_code_locations"))?;
     let mut file_idx: BTreeMap<String, usize> = BTreeMap::new();
-    let mut file_abs: Vec<String> = vec![];
+    let mut found: Vec<SourceFile> = vec![];
+    let mut by_path: HashMap<String, usize> = HashMap::new();
     let mut out = vec![Value::Null; statements];
     for (k, entries) in map {
         let idx: usize = k.parse().map_err(|_| eyre!("statement index {k}"))?;
@@ -319,12 +402,19 @@ fn code_locations(
         let abs = e[0]
             .as_str()
             .ok_or_else(|| eyre!("a location without a file"))?;
-        let name = stable_path(abs, roots)?;
-        let n = file_idx.len();
-        let fi = *file_idx.entry(name).or_insert_with(|| {
-            file_abs.push(abs.to_string());
-            n
-        });
+        let fi = match by_path.get(abs) {
+            Some(fi) => *fi,
+            None => {
+                let file = folders.find(abs)?;
+                let n = file_idx.len();
+                let fi = *file_idx.entry(file.name.clone()).or_insert(n);
+                if fi == n {
+                    found.push(file);
+                }
+                by_path.insert(abs.to_string(), fi);
+                fi
+            }
+        };
         let start = &e[1]["start"];
         // The compiler counts lines and columns from 0.
         out[idx] = json!([
@@ -333,14 +423,16 @@ fn code_locations(
             start["col"].as_u64().unwrap_or(0) + 1
         ]);
     }
+    if found.len() > files::MAX_SOURCES {
+        bail!("the build names more than {} files", files::MAX_SOURCES);
+    }
     let mut files = vec![];
     for (name, i) in &file_idx {
-        let bytes = std::fs::read(&file_abs[*i])
-            .map_err(|e| eyre!("{}: {e} (the build tree must still exist)", file_abs[*i]))?;
+        let bytes = found[*i].read()?;
         let sha = sha256_hex(&bytes);
         let mut f = json!({ "index": i, "path": name, "sha256": sha });
         if embed {
-            f["text"] = json!(String::from_utf8(bytes)?);
+            f["text"] = json!(String::from_utf8(bytes).map_err(|e| eyre!("{name}: {e}"))?);
         }
         files.push(f);
     }
@@ -376,9 +468,35 @@ pub fn load_dir(dir: &Path) -> Result<HashMap<ClassHash, Binding>> {
         };
         let class_hash = ClassHash(hash("classHash")?);
         let mut files = vec![];
-        for f in doc["files"].as_array().cloned().unwrap_or_default() {
+        let listed = doc["files"].as_array().map_or(&[][..], Vec::as_slice);
+        if listed.len() > files::MAX_SOURCES {
+            bail!(
+                "{}: it names more than {} files",
+                p.display(),
+                files::MAX_SOURCES
+            );
+        }
+        for f in listed {
             let path = f["path"].as_str().unwrap_or("").to_string();
+            // It becomes a path below `sources/cairo`, and `bind-class` writes no other.
+            if !files::is_plain(&path) {
+                bail!(
+                    "{}: it names the file {path:?}, which is no plain path below a folder; \
+                     the binding is not used",
+                    p.display()
+                );
+            }
             let text = f["text"].as_str().map(String::from);
+            if text
+                .as_ref()
+                .is_some_and(|t| t.len() as u64 > files::MAX_SOURCE)
+            {
+                bail!(
+                    "{}: the embedded {path} is larger than {} MB",
+                    p.display(),
+                    files::MAX_SOURCE >> 20
+                );
+            }
             // An embedded text is the file the build read, or it is not used.
             if let Some(t) = &text {
                 if Some(sha256_hex(t.as_bytes()).as_str()) != f["sha256"].as_str() {
@@ -510,27 +628,62 @@ pub fn apply(rec: &mut ClassRecord, b: &Binding) -> Result<Bound> {
 mod tests {
     use super::*;
 
+    /// Folders of this test's own, with the files the paths below name.
+    fn laid_out(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("ct-cairo-source-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for file in [
+            "w/checkout/packages/a/src/x.cairo",
+            "w/checkout/packages/a/src/x.txt",
+            "cache/registry/std/v2.15.0/core/src/integer.cairo",
+            "cache/registry/src/scarbs.xyz-9djtpev4jug5q/openzeppelin_token-3.0.0/src/erc20/erc20.cairo",
+            "cache/registry/git/checkouts/starkware-starknet-utils-co5ag083kk1bq/8f41888/packages/utils/src/errors.cairo",
+            "cache/registry/other.cairo",
+            "elsewhere/x.cairo",
+            "elsewhere/registry/std/v2.15.0/core/src/integer.cairo",
+        ] {
+            let file = dir.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "fn x() {}").unwrap();
+        }
+        dir
+    }
+
     #[test]
     fn a_build_path_is_named_the_same_on_every_machine() {
-        let roots = vec![("repo".to_string(), PathBuf::from("/w/checkout"))];
-        let n = |p: &str| stable_path(p, &roots).unwrap();
+        let dir = laid_out("named");
+        let roots = vec![("repo".to_string(), dir.join("w/checkout"))];
+        let folders = SourceFolders::new(&roots, Some(&dir.join("cache"))).unwrap();
+        let find = |p: &str| folders.find(dir.join(p).to_str().unwrap());
+        let n = |p: &str| find(p).unwrap().name;
         assert_eq!(
-            n("/w/checkout/packages/a/src/x.cairo"),
+            n("w/checkout/packages/a/src/x.cairo"),
             "repo/packages/a/src/x.cairo"
         );
         assert_eq!(
-            n("/home/u/.cache/scarb/registry/std/v2.15.0/core/src/integer.cairo"),
+            n("cache/registry/std/v2.15.0/core/src/integer.cairo"),
             "core@2.15.0/src/integer.cairo"
         );
         assert_eq!(
-            n("/c/registry/src/scarbs.xyz-9djtpev4jug5q/openzeppelin_token-3.0.0/src/erc20/erc20.cairo"),
+            n("cache/registry/src/scarbs.xyz-9djtpev4jug5q/openzeppelin_token-3.0.0/src/erc20/erc20.cairo"),
             "openzeppelin_token@3.0.0/src/erc20/erc20.cairo"
         );
         assert_eq!(
-            n("/c/registry/git/checkouts/starkware-starknet-utils-co5ag083kk1bq/8f41888/packages/utils/src/errors.cairo"),
+            n("cache/registry/git/checkouts/starkware-starknet-utils-co5ag083kk1bq/8f41888/packages/utils/src/errors.cairo"),
             "starkware-starknet-utils@8f41888/packages/utils/src/errors.cairo"
         );
-        // CONTROL: a path under no root and outside Scarb's cache is refused, not leaked.
-        assert!(stable_path("/home/u/elsewhere/x.cairo", &roots).is_err());
+        // A path is judged by where the file is, not by what it says.
+        for p in [
+            "elsewhere/x.cairo",
+            "elsewhere/registry/std/v2.15.0/core/src/integer.cairo",
+            "w/checkout/../../elsewhere/x.cairo",
+            "cache/registry/other.cairo",
+        ] {
+            let error = find(p).err().expect(p).to_string();
+            assert!(error.contains("is below no --root"), "{error}");
+        }
+        let error = find("w/checkout/packages/a/src/x.txt").err().unwrap();
+        assert!(error.to_string().contains("no ordinary .cairo file"));
     }
 }

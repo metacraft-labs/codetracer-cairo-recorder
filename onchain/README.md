@@ -74,6 +74,27 @@ is one, and `tests/offline.rs` replays it with two control arms (a one-unit chan
 single prestate value must surface as a divergence; with the observer off nothing may be
 recorded).
 
+## Files it reads and writes
+
+* **Sources of a build** (`bind-class`): an ordinary `.cairo` file of up to 16 MB that,
+  with links resolved, lies below a `--root` or in a package of Scarb's cache
+  (`registry/std`, `registry/src`, `registry/git/checkouts`). The cache is the one
+  `--scarb-cache` names, otherwise `SCARB_CACHE`, otherwise Scarb's default folder. A build
+  that names any other file is not bound, and the error names the file.
+* **File names in a binding** are plain parts below a folder: no `..`, no absolute path, no
+  backslash, colon or control character, and at most 1024 bytes. `bind-class` writes no
+  other, and `trace-block` refuses a binding that holds one.
+* **Output** is new files: each is written under another name in its folder and renamed into
+  place, so a file under its own name is whole. A link in its place is replaced, not
+  followed; a pipe, a socket or a device there is refused. A file that is replaced keeps
+  its access rights. The folder has to be writable, and `/dev/stdout` is no output. The
+  output folder itself may be a link; a linked folder below it is refused.
+* **A transcript's answers** are ordinary files in its `answers/` folder.
+* **Sizes**, far above the largest measured: 256 MB for one answer, packed or unpacked, 2 GB
+  for a transcript's answers together and 64 MB for its index; 64 MB for an unpacked Cairo 0
+  program; 256 MB for a binding, a build or a class, 16 MB for a source text in a binding,
+  and 10,000 files in a binding.
+
 ## Limits, stated
 
 * Starknet `0.13.0` through `0.14.4`: the executor carries versioned constants for no

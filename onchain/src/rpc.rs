@@ -12,6 +12,8 @@ use std::time::Duration;
 use eyre::{bail, eyre, Result};
 use serde_json::{json, Value};
 
+use crate::files;
+
 /// Starknet spec error codes this crate distinguishes.
 pub const CONTRACT_NOT_FOUND: i64 = 20;
 pub const CLASS_HASH_NOT_FOUND: i64 = 28;
@@ -97,8 +99,10 @@ impl Rpc {
                 let req = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
                 match self.agent.post(&self.url).send_json(req) {
                     Ok(resp) => {
-                        let v: Value = resp.into_json()?;
-                        got = Some(v);
+                        let what = format!("the answer to {method}");
+                        let body = resp.into_reader();
+                        let body = files::read_up_to(body, files::MAX_ANSWER, &what)?;
+                        got = Some(serde_json::from_slice(&body)?);
                         break;
                     }
                     // POLICY refusals (429/503/…) are retried with backoff; an HTTP error

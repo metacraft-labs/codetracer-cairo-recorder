@@ -36,6 +36,7 @@ flate2 = "1"
 sha2 = "0.10"
 base64 = "0.22"
 eyre = "0.6"
+libc = "0.2"
 clap = { version = "4", features = ["derive"] }
 
 # THE EXECUTOR, WITH CODETRACER'S OBSERVER. `vendor/blockifier` is produced by

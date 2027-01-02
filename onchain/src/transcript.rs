@@ -7,21 +7,23 @@
 //! keeps a re-recorded transcript's diff to the answers that changed.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::Path;
 
-use eyre::{eyre, Context, Result};
+use eyre::{bail, eyre, Result};
 use serde_json::{json, Value};
 
+use crate::files::{self, Folder};
+
 pub fn write(dir: &Path, endpoint: &str, answers: &BTreeMap<String, Value>) -> Result<usize> {
-    let ans = dir.join("answers");
-    std::fs::create_dir_all(&ans)?;
+    let dir = Folder::named_or_made(dir)?;
+    let ans = dir.folder("answers".as_ref())?;
     let mut index = BTreeMap::new();
     for (i, (key, v)) in answers.iter().enumerate() {
         let name = format!("{i:05}.json.gz");
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
         gz.write_all(serde_json::to_string(v)?.as_bytes())?;
-        std::fs::write(ans.join(&name), gz.finish()?)?;
+        ans.write(name.as_ref(), &gz.finish()?)?;
         index.insert(key.clone(), name);
     }
     // WHEN the answers were taken, because a replay's own clock says nothing about the
@@ -36,18 +38,19 @@ pub fn write(dir: &Path, endpoint: &str, answers: &BTreeMap<String, Value>) -> R
         "recordedAtUnix": recorded_at,
         "answers": index,
     });
-    std::fs::write(
-        dir.join("index.json"),
-        serde_json::to_string_pretty(&doc)? + "\n",
-    )?;
+    let text = serde_json::to_string_pretty(&doc)? + "\n";
+    dir.write("index.json".as_ref(), text.as_bytes())?;
     Ok(answers.len())
 }
 
 pub fn read(dir: &Path) -> Result<(String, BTreeMap<String, Value>)> {
+    read_within(dir, files::MAX_TRANSCRIPT)
+}
+
+/// The same, with at most `max` bytes of answers together once unpacked.
+fn read_within(dir: &Path, max: u64) -> Result<(String, BTreeMap<String, Value>)> {
     let idx_path = dir.join("index.json");
-    let doc: Value = serde_json::from_str(
-        &std::fs::read_to_string(&idx_path).with_context(|| format!("{}", idx_path.display()))?,
-    )?;
+    let doc: Value = serde_json::from_str(&files::read_text(&idx_path, files::MAX_INDEX)?)?;
     if doc["format"] != "codetracer-cairo-onchain/rpc-transcript@1" {
         return Err(eyre!(
             "{}: not a transcript this tool wrote ({})",
@@ -55,18 +58,53 @@ pub fn read(dir: &Path) -> Result<(String, BTreeMap<String, Value>)> {
             doc["format"]
         ));
     }
+    let folder = Folder::named(dir)?;
+    let mut total = 0;
     let mut out = BTreeMap::new();
     for (key, file) in doc["answers"].as_object().cloned().unwrap_or_default() {
         let f = file
             .as_str()
             .ok_or_else(|| eyre!("index entry for {key} is not a file name"))?;
-        let bytes = std::fs::read(dir.join("answers").join(f))?;
-        let mut s = String::new();
-        flate2::read::GzDecoder::new(&bytes[..]).read_to_string(&mut s)?;
+        // A file of `answers/` itself: no other folder, and no link out of it.
+        if !files::is_plain(f) || f.contains('/') {
+            bail!(
+                "{}: an answer's file is named {f:?}, which is no plain file name",
+                idx_path.display()
+            );
+        }
+        let packed = folder.read(&Path::new("answers").join(f), files::MAX_ANSWER)?;
+        let s = files::unpack(&packed, files::MAX_ANSWER, &format!("answer {f}"))?;
+        total += s.len() as u64;
+        if total > max {
+            bail!(
+                "{}: its answers together are larger than {} MB",
+                idx_path.display(),
+                max >> 20
+            );
+        }
         out.insert(key, serde_json::from_str(&s)?);
     }
     Ok((
         doc["endpoint"].as_str().unwrap_or("transcript").to_string(),
         out,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_transcript_is_read_up_to_its_limit() {
+        let dir = std::env::temp_dir().join(format!("ct-cairo-transcript-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Each answer is a little over half a megabyte.
+        let answers: BTreeMap<String, Value> = (0..3)
+            .map(|i| (format!("call {i}"), json!("x".repeat(600 << 10))))
+            .collect();
+        write(&dir, "here", &answers).unwrap();
+        assert_eq!(read_within(&dir, 2 << 20).unwrap().1, answers);
+        let error = read_within(&dir, 1 << 20).unwrap_err().to_string();
+        assert!(error.ends_with("together are larger than 1 MB"), "{error}");
+    }
 }

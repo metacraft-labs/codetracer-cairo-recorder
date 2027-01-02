@@ -8,7 +8,8 @@
 #
 # Each answer is stored as OUTDIR/<class_hash>.voyager.json, with its sha256 beside it,
 # BEFORE anything parses it. What it holds is untrusted input: only `bind-class`'s
-# class-hash comparison decides whether a build of it is shown.
+# class-hash comparison decides whether a build of it is shown. Both are new files, put
+# into place by renaming: a link that lies there is replaced, not followed.
 #
 # The controls, applied to the one endpoint this fetch is allowed to call:
 #   - the provider is FIXED (public-api.voyager.online over https); no part of the URL
@@ -66,8 +67,10 @@ for h in "$@"; do
     echo "$h: fetch failed" >&2; rm -f "$tmp"; status=1; continue
   fi
   case "$code" in
-    200) mv "$tmp" "$dest"
-         sha256sum "$dest" | sed "s#  .*#  $(basename "$dest")#" > "$dest.sha256"
+    200) sum="$(mktemp "$dest.tmp.XXXXXX")"
+         sha256sum < "$tmp" | sed "s#  .*#  $(basename "$dest")#" > "$sum"
+         mv -fT "$tmp" "$dest"
+         mv -fT "$sum" "$dest.sha256"
          echo "$h: $size bytes -> $dest" ;;
     404) rm -f "$tmp"; echo "$h: not verified on Voyager (404)" ;;
     *)   rm -f "$tmp"; echo "$h: HTTP $code; nothing stored" >&2; status=1 ;;

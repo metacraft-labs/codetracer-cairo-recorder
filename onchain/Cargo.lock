@@ -1486,6 +1486,7 @@ dependencies = [
  "eyre",
  "flate2",
  "indexmap 2.14.2",
+ "libc",
  "num-bigint",
  "serde",
  "serde_json",

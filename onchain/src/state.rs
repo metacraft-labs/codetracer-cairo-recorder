@@ -8,7 +8,6 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::Read;
 use std::rc::Rc;
 
 use base64::Engine;
@@ -33,6 +32,7 @@ use starknet_api::deprecated_contract_class::{
 use starknet_api::state::{SierraContractClass, StorageKey};
 use starknet_types_core::felt::Felt;
 
+use crate::files;
 use crate::rpc::{Answer, Rpc, CLASS_HASH_NOT_FOUND, CONTRACT_NOT_FOUND};
 
 /// What this run learned about one class, kept so the recorder can write a listing of
@@ -401,8 +401,8 @@ pub fn class_from_rpc(class_hash: ClassHash, raw: Value) -> Result<ClassRecord> 
             .as_str()
             .ok_or_else(|| eyre!("class {class_hash}: a Cairo 0 class with no program"))?;
         let gz = base64::engine::general_purpose::STANDARD.decode(program_b64)?;
-        let mut text = String::new();
-        flate2::read::GzDecoder::new(&gz[..]).read_to_string(&mut text)?;
+        let what = format!("the program of class {class_hash}");
+        let text = files::unpack(&gz, files::MAX_PROGRAM, &what)?;
         let program: Program = serde_json::from_str(&text)?;
         let mut entry_points_by_type = HashMap::new();
         for (key, ty) in [

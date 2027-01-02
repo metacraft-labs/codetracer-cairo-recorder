@@ -23,6 +23,7 @@
 //! `report.json` and `block.json`, and none of it is summarised away.
 
 mod block;
+mod files;
 mod listing;
 mod record;
 mod rpc;
@@ -119,11 +120,16 @@ enum Command {
         /// Published verbatim beside the binding.
         #[arg(long = "build")]
         build: Vec<String>,
-        /// `LABEL=DIR`, repeated: a build path under DIR is published as `LABEL/<relative>`.
-        /// Paths in Scarb's cache are named by package and version without one; any other
-        /// path is refused, so no machine-specific path reaches a binding.
+        /// `LABEL=DIR`, repeated: a source file that lies below DIR is published as
+        /// `LABEL/<relative>`. Files in Scarb's cache are named by package and version
+        /// without one; any other file is refused, so no machine-specific path reaches a
+        /// binding.
         #[arg(long = "root")]
         roots: Vec<String>,
+        /// Scarb's cache folder, which holds the packages the build used. Default:
+        /// `SCARB_CACHE`, or Scarb's folder in the user's cache folder.
+        #[arg(long)]
+        scarb_cache: Option<PathBuf>,
         /// Carry the text of every file a statement location names, so a trace can
         /// position steps on Cairo lines. Only for sources whose licences allow it to be
         /// republished; without it the binding carries names and file hashes only.
@@ -194,6 +200,7 @@ fn main() -> Result<()> {
             built,
             build,
             roots,
+            scarb_cache,
             embed_sources,
             out,
         } => {
@@ -218,21 +225,23 @@ fn main() -> Result<()> {
                 &built,
                 h,
                 Value::Object(b),
-                &roots,
+                &source::SourceFolders::new(&roots, scarb_cache.as_deref())?,
                 embed_sources,
             )?;
-            let text = serde_json::to_string(&doc)?;
+            let mut bytes = serde_json::to_string(&doc)?.into_bytes();
+            if bytes.len() as u64 > files::MAX_DOCUMENT {
+                bail!(
+                    "the binding would be larger than {} MB, which trace-block doesn't read",
+                    files::MAX_DOCUMENT >> 20
+                );
+            }
             if out.extension().is_some_and(|x| x == "gz") {
                 use std::io::Write;
-                let mut gz = flate2::write::GzEncoder::new(
-                    std::fs::File::create(&out)?,
-                    flate2::Compression::best(),
-                );
-                gz.write_all(text.as_bytes())?;
-                gz.finish()?;
-            } else {
-                std::fs::write(&out, text)?;
+                let mut gz = flate2::write::GzEncoder::new(vec![], flate2::Compression::best());
+                gz.write_all(&bytes)?;
+                bytes = gz.finish()?;
             }
+            files::write_named(&out, &bytes)?;
             eprintln!(
                 "bound {}: {} functions named, {} -> {}",
                 doc["classHash"].as_str().unwrap_or(""),
@@ -307,7 +316,8 @@ fn enumerate(rpc: &rpc::Rpc, from: u64, to: u64, out: &Path) -> Result<()> {
         "perBlock": blocks,
         "rows": rows,
     });
-    std::fs::write(out, serde_json::to_string_pretty(&doc)? + "\n")?;
+    let text = serde_json::to_string_pretty(&doc)? + "\n";
+    files::write_named(out, text.as_bytes())?;
     eprintln!(
         "enumerate {from}..={to}: {} block(s), {} transaction(s); the blocks' own counts sum to {stated_sum} -> {}",
         doc["blocks"],
@@ -350,6 +360,12 @@ fn gas_vector_unpopulated(receipt: &Value, trace_root: &Value) -> bool {
 fn hexu(v: &Value) -> Option<u128> {
     v.as_str()
         .and_then(|s| u128::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+}
+
+fn is_hash(text: &str) -> bool {
+    text.strip_prefix("0x").is_some_and(|hex| {
+        (1..=64).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    })
 }
 
 fn fh(v: &Value) -> Option<Felt> {
@@ -496,6 +512,12 @@ fn trace_block(
         blk.starknet_version,
         blk.txs.len()
     );
+    for (hash, _, _) in &blk.txs {
+        // It names a folder of the output.
+        if !is_hash(hash) {
+            bail!("block {number}: the transaction hash {hash:?} is no hexadecimal number");
+        }
+    }
     let wanted: Vec<String> = wanted.iter().map(|h| h.to_lowercase()).collect();
     for w in &wanted {
         if !blk.txs.iter().any(|(h, _, _)| h == w) {
@@ -644,7 +666,7 @@ fn trace_block(
         }
     };
 
-    std::fs::create_dir_all(out_dir)?;
+    let out = files::Folder::named_or_made(out_dir)?;
     let mut tx_reports = vec![];
     for e in &executed {
         let trace_root = trace_by_hash.get(&e.hash).cloned().unwrap_or(Value::Null);
@@ -939,9 +961,8 @@ fn trace_block(
             });
             continue;
         }
-        let dir = out_dir.join(&e.hash);
-        let src = dir.join("sources");
-        std::fs::create_dir_all(&src)?;
+        let dir = out.folder(e.hash.as_ref())?;
+        let src = dir.folder("sources".as_ref())?;
         let mut listings = HashMap::new();
         let mut paths = HashMap::new();
         let mut abis = HashMap::new();
@@ -1003,8 +1024,8 @@ fn trace_block(
                 }
                 cairo_at.insert(f.class_hash, at);
             }
-            let p = src.join(format!("{}.casm", f.class_hash.0.to_hex_string()));
-            std::fs::write(&p, &l.text)?;
+            let name = format!("{}.casm", f.class_hash.0.to_hex_string());
+            src.write(name.as_ref(), l.text.as_bytes())?;
             class_rows.push(json!({
                 "classHash": rec.class_hash.0.to_hex_string(),
                 "entryPoints": l.entry_names.values().collect::<Vec<_>>(),
@@ -1096,9 +1117,7 @@ fn trace_block(
         }
         let mut cairo_files = vec![];
         for (interned, text) in cairo_texts.iter().filter(|(p, _)| used.contains(p)) {
-            let on_disk = dir.join(interned);
-            std::fs::create_dir_all(on_disk.parent().unwrap_or(&dir))?;
-            std::fs::write(&on_disk, text)?;
+            dir.write(interned.strip_prefix(".")?, text.as_bytes())?;
             cairo_files.push((
                 interned.clone(),
                 text.lines().map(|l| l.len() as u32).collect::<Vec<_>>(),
@@ -1113,18 +1132,17 @@ fn trace_block(
         };
         let recording_id =
             record::derived_recording_id(blk.info.block_timestamp.0, &Felt::from_hex(&e.hash)?);
-        let r = record::write_container(
-            &label,
-            &recording_id,
-            &dir,
-            &e.frames,
-            &events_by_frame,
-            revert.as_deref(),
-            &cx,
-        )?;
-        let bytes = std::fs::metadata(&r.container)
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let (r, bytes) = dir.write_by_path(&format!("{label}.ct"), |dir| {
+            record::write_container(
+                &label,
+                &recording_id,
+                dir,
+                &e.frames,
+                &events_by_frame,
+                revert.as_deref(),
+                &cx,
+            )
+        })?;
         // THE PC ON EVERY STEP, which the container cannot keep for a step shown on a Cairo
         // line. A capture input for the producer's instruction stream (Data-Contract §5.4,
         // amended 2026-11-25), not a published file. One entry per container step.
@@ -1137,9 +1155,9 @@ fn trace_block(
             );
         }
         let step_pcs_name = "step-pcs.json";
-        std::fs::write(
-            dir.join(step_pcs_name),
-            serde_json::to_vec(&json!({
+        dir.write(
+            step_pcs_name.as_ref(),
+            &serde_json::to_vec(&json!({
                 "format": STEP_PCS_FORMAT,
                 "steps": r.steps,
                 "classes": r.step_classes.iter().map(|h| h.0.to_hex_string()).collect::<Vec<_>>(),
@@ -1173,9 +1191,9 @@ fn trace_block(
             "entryPointType": f.entry_point_type, "callType": f.call_type,
             "cairo0": f.cairo0, "steps": f.steps.len(), "failed": f.failed, "error": f.error,
         })).collect::<Vec<_>>());
-        std::fs::write(
-            dir.join("report.json"),
-            serde_json::to_string_pretty(&report)?,
+        dir.write(
+            "report.json".as_ref(),
+            serde_json::to_string_pretty(&report)?.as_bytes(),
         )?;
         recorded += 1;
     }
@@ -1209,9 +1227,9 @@ fn trace_block(
         // directory, and its outcome and reason are still part of the block.
         "perTransaction": tx_reports,
     });
-    std::fs::write(
-        out_dir.join("block.json"),
-        serde_json::to_string_pretty(&block_report)?,
+    out.write(
+        "block.json".as_ref(),
+        serde_json::to_string_pretty(&block_report)?.as_bytes(),
     )?;
     let diff_word = if block_diff.get("notMeasured").is_some() {
         "not measured"
